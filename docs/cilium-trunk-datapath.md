@@ -10,10 +10,10 @@ member allocations using datapathv2 + veth**. Enable it on nodes already using
 datapathv2; do not change ordinary Pods' datapath to enable this extension.
 Ordinary shared-IP allocations keep the existing CNI, routing, Service, NAT and
 QoS paths. Exclusive ENI nodes keep their existing ENI-only configuration.
-Netkit and trunk allocations using multiple interfaces, RDMA or VF devices are
-outside this first stage. Use a policy image containing
-the built-in Terway datapath patches and the corresponding Terway image from
-this change. Updating only the policy image does not activate DP.
+Netkit, RDMA and VF devices are outside this stage. Single- and multi-interface
+trunk Pods use one Cilium endpoint and VLAN binding per veth. Use a policy image
+containing the built-in Terway datapath patches and the corresponding Terway
+image from this change. Updating only the policy image does not activate DP.
 
 For each DP trunk allocation, the primary Terway CNI sets the host veth alias
 to `terway-trunk-datapath`. The matching Cilium chainer recognizes that alias
@@ -23,6 +23,14 @@ no additional backend RPC or VLAN binding during creation, restoration or
 deletion. Packet hooks may still run for ordinary traffic on a shared parent
 NIC; unmatched traffic continues without VLAN pop/push. Both CNI binaries must
 contain this contract. CNI results and workload routes remain unchanged.
+
+For a multi-interface trunk Pod, the chainer processes the primary veth and all
+marked trunk veths by name. Additional endpoints use Cilium's secondary-interface
+identity so their CEP names do not replace the primary endpoint. VLAN metadata
+is resolved independently for each interface. Failed ADD rolls back attempted
+endpoints; DP-mode DEL deletes the sandbox's endpoints through Cilium's existing
+batch deletion API and offline queue, including after its network namespace is
+gone. The primary CNI result and unrelated secondary interfaces are preserved.
 
 ## Configuration
 
@@ -86,6 +94,12 @@ recreate workloads. Terway reinstalls the legacy rules during CNI ADD; Cilium
 manages deletion of DP endpoint state. Do not hot-switch existing endpoints.
 
 ## Functional validation
+
+Run `TestPodNetworking_MultiNetwork_Default` with trunk allocations and verify
+that both `eth0` and `eth1` have distinct Cilium endpoints and the VLAN assigned
+to their own member ENI. Check connectivity through each interface, then delete
+and recreate the Pod and check that neither endpoint nor VLAN bindings remain
+from the old sandbox. Also exercise an ordinary primary with a trunk secondary.
 
 Check all three layers before evaluating traffic:
 

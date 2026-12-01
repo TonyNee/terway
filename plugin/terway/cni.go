@@ -240,8 +240,8 @@ func parseSetupConf(ctx context.Context, args *skel.CmdArgs, alloc *rpc.NetConf,
 			return nil, fmt.Errorf("cilium datapath requires datapathv2 shared ENI with a host veth peer")
 		}
 		eni := alloc.GetENIInfo()
-		if eni == nil || eni.GetMAC() == "" || eni.VfId != nil || eni.GetERDMA() || (alloc.IfName != "" && alloc.IfName != args.IfName) {
-			return nil, fmt.Errorf("cilium datapath requires a primary ENI interface without RDMA or VF")
+		if eni == nil || eni.GetMAC() == "" || eni.VfId != nil || eni.GetERDMA() {
+			return nil, fmt.Errorf("cilium datapath requires an ENI interface without RDMA or VF")
 		}
 		if (eni.GetTrunk() && (eni.GetVid() == 0 || eni.GetVid() > 4094)) || (!eni.GetTrunk() && eni.GetVid() != 0) {
 			return nil, fmt.Errorf("invalid VLAN binding for Cilium datapath")
