@@ -1,0 +1,761 @@
+From f33290f876f4facfffd682dff5db75fbc2c5a752 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Tue, 1 Dec 2026 11:31:11 +0800
+Subject: [PATCH 18/18] fix(terway): support trunk multi-interface chaining
+
+Terway installs all of a Pod's network interfaces in one CNI ADD. Select
+its primary veth and every marked trunk veth by name, resolve their VLAN
+allocations independently, and create separate secondary endpoints so
+CEP identifiers do not replace the primary endpoint.
+
+Preserve legacy discovery and ENI inference for ordinary allocations.
+Roll back attempted endpoints on partial ADD failure and check each
+managed interface. In DP mode, use sandbox-scoped batch deletion and
+the existing offline queue so DEL cleans every endpoint after netns loss.
+
+Cover real dual-stack veth/netns discovery, a mixed ordinary/trunk Pod,
+per-interface backend requests, partial API failure and reverse rollback.
+Also cover repeated DEL, sandbox isolation and independent VLAN bindings.
+---
+ .../network/ebpf/terway-datapath.rst          |  14 ++
+ pkg/maps/terwaymap/multinet_test.go           |  44 ++++
+ .../chaining/generic-veth/generic-veth.go     |   8 +-
+ .../chaining/terway/deletion_test.go          |  86 +++++++
+ .../cilium-cni/chaining/terway/multinet.go    | 174 ++++++++++++++
+ .../terway/multinet_privileged_test.go        | 219 ++++++++++++++++++
+ .../chaining/terway/multinet_test.go          |  85 +++++++
+ plugins/cilium-cni/chaining/terway/terway.go  |   8 +-
+ 8 files changed, 635 insertions(+), 3 deletions(-)
+ create mode 100644 pkg/maps/terwaymap/multinet_test.go
+ create mode 100644 plugins/cilium-cni/chaining/terway/deletion_test.go
+ create mode 100644 plugins/cilium-cni/chaining/terway/multinet.go
+ create mode 100644 plugins/cilium-cni/chaining/terway/multinet_privileged_test.go
+ create mode 100644 plugins/cilium-cni/chaining/terway/multinet_test.go
+
+diff --git a/Documentation/network/ebpf/terway-datapath.rst b/Documentation/network/ebpf/terway-datapath.rst
+index 0d9d4926c3..17a68fcb10 100644
+--- a/Documentation/network/ebpf/terway-datapath.rst
++++ b/Documentation/network/ebpf/terway-datapath.rst
+@@ -82,3 +82,17 @@ Terway VLAN properties or an additional backend RPC, and retain their normal
+ creation, restore and deletion paths. Only nonzero VLAN bindings enter the
+ extension's map transactions. Ordinary packets can traverse node hooks and
+ continue without VLAN actions when no trunk binding matches.
++
++Multi-interface trunk Pods
++-------------------------
++
++In DP mode the Terway chainer creates an endpoint for the primary veth and each
++veth marked with the trunk alias. It selects each interface by name and resolves
++its own allocation, parent MAC and VLAN. Secondary endpoints use Cilium's
++secondary-interface identity and separate CEP names. The primary CNI result is
++preserved, and unmarked secondary interfaces are not added to the extension.
++
++An ADD failure removes attempted endpoints in reverse order. DP-mode DEL uses
++the existing sandbox-scoped batch deletion API, including its offline queue,
++so all interfaces are cleaned even when the network namespace no longer exists.
++Sandbox identity prevents a late delete from targeting a replacement Pod.
+diff --git a/pkg/maps/terwaymap/multinet_test.go b/pkg/maps/terwaymap/multinet_test.go
+new file mode 100644
+index 0000000000..1ad2c93724
+--- /dev/null
++++ b/pkg/maps/terwaymap/multinet_test.go
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package terwaymap
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/cilium/cilium/pkg/terway"
++)
++
++func TestMultiInterfaceBindings(t *testing.T) {
++	s, backend := newTestStore()
++	ips := [][]netip.Addr{
++		{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("fd00:1::2")},
++		{netip.MustParseAddr("192.0.3.2"), netip.MustParseAddr("fd00:2::2")},
++	}
++	for i := range ips {
++		binding := terway.Binding{VLAN: uint16(100 * (i + 1)), ParentMAC: testBinding.ParentMAC}
++		require.NoError(t, s.Upsert(uint32(i+1), uint32(i+11), 2, ips[i], binding, nil))
++	}
++	for i := range ips {
++		link := backend.entries[Key{IfIndex: uint32(i + 11), Kind: Link}]
++		require.Equal(t, uint16(100*(i+1)), link.VLAN)
++		for _, ip := range ips[i] {
++			require.Equal(t, link, backend.entries[AddressKey(2, ip)])
++		}
++	}
++	require.NoError(t, s.Delete(1))
++	require.NotContains(t, backend.entries, Key{IfIndex: 11, Kind: Link})
++	for _, ip := range ips[0] {
++		require.NotContains(t, backend.entries, AddressKey(2, ip))
++	}
++	require.Contains(t, backend.entries, Key{IfIndex: 2, Kind: Parent})
++	require.Equal(t, uint16(200), backend.entries[Key{IfIndex: 12, Kind: Link}].VLAN)
++	for _, ip := range ips[1] {
++		require.Equal(t, uint32(2), backend.entries[AddressKey(2, ip)].Owner)
++	}
++	require.NoError(t, s.Delete(2))
++	require.Empty(t, backend.entries)
++}
+diff --git a/plugins/cilium-cni/chaining/generic-veth/generic-veth.go b/plugins/cilium-cni/chaining/generic-veth/generic-veth.go
+index 1bba213092..80c29a9068 100644
+--- a/plugins/cilium-cni/chaining/generic-veth/generic-veth.go
++++ b/plugins/cilium-cni/chaining/generic-veth/generic-veth.go
+@@ -28,6 +28,11 @@ import (
+ )
+ 
+ type GenericVethChainer struct {
++	// InterfaceName selects one container interface when a provider creates
++	// several endpoints in a single CNI invocation. Empty keeps legacy discovery.
++	InterfaceName string
++	// IsSecondaryInterface gives additional interfaces their own CEP identity.
++	IsSecondaryInterface bool
+ 	// UsesEndpointBinding selects interfaces that require provider metadata.
+ 	// All other interfaces retain the existing ENI inference and creation path.
+ 	UsesEndpointBinding func(netlink.Link) bool
+@@ -88,7 +93,7 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 				logfields.Interface, link.Attrs(),
+ 			)
+ 
+-			if link.Type() != "veth" {
++			if link.Type() != "veth" || (f.InterfaceName != "" && link.Attrs().Name != f.InterfaceName) {
+ 				continue
+ 			}
+ 
+@@ -220,6 +225,7 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 		Mac:                    vethLXCMac,
+ 		InterfaceName:          vethHostName,
+ 		ContainerInterfaceName: vethLXCName,
++		IsSecondaryInterface:   f.IsSecondaryInterface,
+ 		K8sPodName:             string(pluginCtx.CniArgs.K8S_POD_NAME),
+ 		K8sNamespace:           string(pluginCtx.CniArgs.K8S_POD_NAMESPACE),
+ 		K8sUID:                 string(pluginCtx.CniArgs.K8S_POD_UID),
+diff --git a/plugins/cilium-cni/chaining/terway/deletion_test.go b/plugins/cilium-cni/chaining/terway/deletion_test.go
+new file mode 100644
+index 0000000000..7db200e741
+--- /dev/null
++++ b/plugins/cilium-cni/chaining/terway/deletion_test.go
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package terway
++
++import (
++	"encoding/json"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/cilium/hive/hivetest"
++	"github.com/containernetworking/cni/pkg/skel"
++	"github.com/stretchr/testify/require"
++
++	"github.com/cilium/cilium/api/v1/models"
++	endpointid "github.com/cilium/cilium/pkg/endpoint/id"
++	chainingapi "github.com/cilium/cilium/plugins/cilium-cni/chaining/api"
++	"github.com/cilium/cilium/plugins/cilium-cni/lib"
++	cnitypes "github.com/cilium/cilium/plugins/cilium-cni/types"
++)
++
++func TestDeleteTerwaySandbox(t *testing.T) {
++	for _, dp := range []bool{false, true} {
++		t.Run(map[bool]string{false: "legacy", true: "datapath"}[dp], func(t *testing.T) {
++			socket := filepath.Join(t.TempDir(), "agent.sock")
++			listener, err := net.Listen("unix", socket)
++			require.NoError(t, err)
++			t.Setenv("CILIUM_SOCK", socket)
++			var mu sync.Mutex
++			endpoints := map[string]string{"old:eth0": "old", "old:eth1": "old", "new:eth0": "new"}
++			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				mu.Lock()
++				defer mu.Unlock()
++				switch {
++				case r.Method == http.MethodGet && r.URL.Path == "/v1/config":
++					_, _ = w.Write([]byte(`{}`))
++				case r.Method == http.MethodDelete && r.URL.Path == "/v1/endpoint":
++					var req models.EndpointBatchDeleteRequest
++					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++						http.Error(w, err.Error(), http.StatusBadRequest)
++						return
++					}
++					for key, owner := range endpoints {
++						if owner == req.ContainerID {
++							delete(endpoints, key)
++						}
++					}
++				case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/endpoint/"):
++					key := strings.TrimPrefix(r.URL.Path, "/v1/endpoint/"+string(endpointid.CNIAttachmentIdPrefix)+":")
++					delete(endpoints, key)
++				default:
++					http.Error(w, "unexpected request", http.StatusNotFound)
++				}
++			}))
++			require.NoError(t, server.Listener.Close())
++			server.Listener = listener
++			server.Start()
++			t.Cleanup(server.Close)
++			p := chainingapi.PluginContext{
++				Logger:  hivetest.Logger(t),
++				Args:    &skel.CmdArgs{ContainerID: "old", IfName: "eth0", Netns: "/removed/netns"},
++				NetConf: &cnitypes.NetConf{TerwayDatapath: dp},
++			}
++			chainer := &terwayChainer{}
++			for range 2 {
++				require.NoError(t, chainer.Delete(t.Context(), p, lib.NewDeletionFallbackClient(p.Logger)))
++			}
++			mu.Lock()
++			defer mu.Unlock()
++			require.Contains(t, endpoints, "new:eth0")
++			require.NotContains(t, endpoints, "old:eth0")
++			if dp {
++				require.NotContains(t, endpoints, "old:eth1")
++			} else {
++				require.Contains(t, endpoints, "old:eth1")
++			}
++			require.Equal(t, "eth0", p.Args.IfName)
++		})
++	}
++}
+diff --git a/plugins/cilium-cni/chaining/terway/multinet.go b/plugins/cilium-cni/chaining/terway/multinet.go
+new file mode 100644
+index 0000000000..407eafdb8f
+--- /dev/null
++++ b/plugins/cilium-cni/chaining/terway/multinet.go
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package terway
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++
++	cniTypesVer "github.com/containernetworking/cni/pkg/types/100"
++	"github.com/vishvananda/netlink"
++
++	"github.com/cilium/cilium/pkg/client"
++	endpointid "github.com/cilium/cilium/pkg/endpoint/id"
++	"github.com/cilium/cilium/pkg/netns"
++	chainingapi "github.com/cilium/cilium/plugins/cilium-cni/chaining/api"
++	genericveth "github.com/cilium/cilium/plugins/cilium-cni/chaining/generic-veth"
++	"github.com/cilium/cilium/plugins/cilium-cni/lib"
++)
++
++type terwayChainer struct {
++	genericveth.GenericVethChainer
++}
++
++type containerInterface struct {
++	name      string
++	peerIndex int
++	trunk     bool
++}
++
++// selectInterfaces preserves legacy discovery for ordinary allocations. A DP
++// trunk Pod needs the primary veth plus every marked trunk veth, independently
++// of the order returned by netlink. Unrelated secondary interfaces stay alone.
++func selectInterfaces(primary string, interfaces []containerInterface) []string {
++	hasTrunk := false
++	for _, iface := range interfaces {
++		hasTrunk = hasTrunk || iface.trunk
++	}
++	if !hasTrunk {
++		return nil
++	}
++	var selected []string
++	for _, iface := range interfaces {
++		if iface.name == primary || iface.trunk {
++			selected = append(selected, iface.name)
++		}
++	}
++	slices.Sort(selected)
++	// Create the primary endpoint first and retain its CNI result.
++	if i := slices.Index(selected, primary); i > 0 {
++		selected = append([]string{primary}, append(selected[:i], selected[i+1:]...)...)
++	}
++	return selected
++}
++
++func discoverInterfaces(p chainingapi.PluginContext) ([]string, error) {
++	ns, err := netns.OpenPinned(p.Args.Netns)
++	if err != nil {
++		return nil, err
++	}
++	defer ns.Close()
++	var interfaces []containerInterface
++	if err := ns.Do(func() error {
++		links, err := netlink.LinkList()
++		if err != nil {
++			return err
++		}
++		for _, link := range links {
++			veth, ok := link.(*netlink.Veth)
++			if !ok {
++				continue
++			}
++			peer, err := netlink.VethPeerIndex(veth)
++			if err != nil {
++				return err
++			}
++			interfaces = append(interfaces, containerInterface{name: link.Attrs().Name, peerIndex: peer})
++		}
++		return nil
++	}); err != nil {
++		return nil, err
++	}
++	for i := range interfaces {
++		peer, err := netlink.LinkByIndex(interfaces[i].peerIndex)
++		if err != nil {
++			return nil, err
++		}
++		interfaces[i].trunk = usesTrunkBinding(peer)
++	}
++	return selectInterfaces(p.Args.IfName, interfaces), nil
++}
++
++func interfaceContext(p chainingapi.PluginContext, name string) chainingapi.PluginContext {
++	args := *p.Args
++	args.IfName = name
++	p.Args = &args
++	return p
++}
++
++// addInterfaces rolls back attempted interfaces too: an API error may arrive
++// after the agent has already inserted the endpoint into its manager.
++func addInterfaces(p chainingapi.PluginContext, names []string,
++	add func(chainingapi.PluginContext, bool) (*cniTypesVer.Result, error),
++	remove func(string) error,
++) (*cniTypesVer.Result, error) {
++	var result *cniTypesVer.Result
++	for i, name := range names {
++		res, err := add(interfaceContext(p, name), name != p.Args.IfName)
++		if err != nil {
++			for j := i; j >= 0; j-- {
++				if cleanupErr := remove(names[j]); cleanupErr != nil {
++					err = errors.Join(err, fmt.Errorf("rollback interface %s: %w", names[j], cleanupErr))
++				}
++			}
++			return nil, fmt.Errorf("add Terway interface %s: %w", name, err)
++		}
++		if i == 0 {
++			result = res
++		}
++	}
++	return result, nil
++}
++
++func (c *terwayChainer) Add(ctx context.Context, p chainingapi.PluginContext, cli *client.Client) (*cniTypesVer.Result, error) {
++	if !p.NetConf.TerwayDatapath {
++		return c.GenericVethChainer.Add(ctx, p, cli)
++	}
++	names, err := discoverInterfaces(p)
++	if err != nil {
++		return nil, fmt.Errorf("discover Terway interfaces: %w", err)
++	}
++	if len(names) == 0 {
++		return c.GenericVethChainer.Add(ctx, p, cli)
++	}
++	return addInterfaces(p, names, func(scoped chainingapi.PluginContext, secondary bool) (*cniTypesVer.Result, error) {
++		chainer := c.GenericVethChainer
++		chainer.InterfaceName = scoped.Args.IfName
++		chainer.IsSecondaryInterface = secondary
++		return chainer.Add(ctx, scoped, cli)
++	}, func(name string) error {
++		return cli.EndpointDelete(endpointid.NewCNIAttachmentID(p.Args.ContainerID, name))
++	})
++}
++
++func (c *terwayChainer) Delete(ctx context.Context, p chainingapi.PluginContext, cli *lib.DeletionFallbackClient) error {
++	if p.NetConf.TerwayDatapath {
++		// Terway creates the Pod's interfaces in one ADD. Batch deletion by
++		// sandbox ID also works after netns removal and in the offline queue.
++		// A delayed DEL for an old sandbox cannot delete its replacement.
++		p = interfaceContext(p, "")
++	}
++	return c.GenericVethChainer.Delete(ctx, p, cli)
++}
++
++func (c *terwayChainer) Check(ctx context.Context, p chainingapi.PluginContext, cli *client.Client) error {
++	if !p.NetConf.TerwayDatapath {
++		return c.GenericVethChainer.Check(ctx, p, cli)
++	}
++	names, err := discoverInterfaces(p)
++	if err != nil {
++		return fmt.Errorf("discover Terway interfaces: %w", err)
++	}
++	if len(names) == 0 {
++		return c.GenericVethChainer.Check(ctx, p, cli)
++	}
++	for _, name := range names {
++		if err := c.GenericVethChainer.Check(ctx, interfaceContext(p, name), cli); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go b/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go
+new file mode 100644
+index 0000000000..02873672fb
+--- /dev/null
++++ b/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package terway
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/cilium/hive/hivetest"
++	"github.com/containernetworking/cni/pkg/skel"
++	cniTypes "github.com/containernetworking/cni/pkg/types"
++	"github.com/stretchr/testify/require"
++	"github.com/vishvananda/netlink"
++	"google.golang.org/grpc"
++	"google.golang.org/protobuf/encoding/protojson"
++	"google.golang.org/protobuf/types/dynamicpb"
++
++	"github.com/cilium/cilium/api/v1/models"
++	"github.com/cilium/cilium/pkg/client"
++	endpointid "github.com/cilium/cilium/pkg/endpoint/id"
++	"github.com/cilium/cilium/pkg/netns"
++	"github.com/cilium/cilium/pkg/terway"
++	"github.com/cilium/cilium/pkg/testutils"
++	chainingapi "github.com/cilium/cilium/plugins/cilium-cni/chaining/api"
++	genericveth "github.com/cilium/cilium/plugins/cilium-cni/chaining/generic-veth"
++	cnitypes "github.com/cilium/cilium/plugins/cilium-cni/types"
++)
++
++func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
++	testutils.PrivilegedTest(t)
++	for _, tt := range []struct {
++		name          string
++		failSecondary bool
++		primaryTrunk  bool
++	}{
++		{name: "success", primaryTrunk: true},
++		{name: "rollback", primaryTrunk: true, failSecondary: true},
++		{name: "ordinary-primary"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			ns, err := netns.New()
++			require.NoError(t, err)
++			t.Cleanup(func() { _ = ns.Close() })
++			parent := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "tw-parent", HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}}}
++			require.NoError(t, netlink.LinkAdd(parent))
++			t.Cleanup(func() { _ = netlink.LinkDel(parent) })
++			parentLink, err := netlink.LinkByName("tw-parent")
++			require.NoError(t, err)
++			if !tt.primaryTrunk {
++				// Supply the ordinary primary's existing source-rule inference
++				// path. It must not request a VLAN allocation from the backend.
++				require.NoError(t, netlink.LinkSetUp(parentLink))
++				rule := netlink.NewRule()
++				rule.Src = &net.IPNet{IP: net.ParseIP("192.0.2.2"), Mask: net.CIDRMask(32, 32)}
++				rule.Table = 34567
++				require.NoError(t, netlink.RuleAdd(rule))
++				t.Cleanup(func() { _ = netlink.RuleDel(rule) })
++				route := &netlink.Route{LinkIndex: parentLink.Attrs().Index, Table: rule.Table, Scope: netlink.SCOPE_LINK, Dst: &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}}
++				require.NoError(t, netlink.RouteAdd(route))
++				t.Cleanup(func() { _ = netlink.RouteDel(route) })
++			}
++
++			// Reverse creation order to ensure eth1 is not mistaken for eth0.
++			for _, i := range []int{1, 0, 2} {
++				name := fmt.Sprintf("eth%d", i)
++				host := fmt.Sprintf("tw-host%d", i)
++				veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: name, PeerNamespace: netlink.NsFd(ns.FD())}
++				require.NoError(t, netlink.LinkAdd(veth))
++				t.Cleanup(func() { _ = netlink.LinkDel(veth) })
++				hostLink, err := netlink.LinkByName(host)
++				require.NoError(t, err)
++				if i == 1 || (i == 0 && tt.primaryTrunk) {
++					require.NoError(t, netlink.LinkSetAlias(hostLink, trunkDatapathAlias))
++				}
++				require.NoError(t, ns.Do(func() error {
++					link, err := netlink.LinkByName(name)
++					if err != nil {
++						return err
++					}
++					for _, cidr := range []string{fmt.Sprintf("192.0.%d.2/24", i+2), fmt.Sprintf("fd00:%d::2/64", i+1)} {
++						addr, err := netlink.ParseAddr(cidr)
++						if err != nil {
++							return err
++						}
++						if err := netlink.AddrAdd(link, addr); err != nil {
++							return err
++						}
++					}
++					return nil
++				}))
++			}
++
++			socket := filepath.Join(t.TempDir(), "backend.sock")
++			listener, err := net.Listen("unix", socket)
++			require.NoError(t, err)
++			backend := grpc.NewServer()
++			var queries atomic.Int32
++			backend.RegisterService(&grpc.ServiceDesc{ServiceName: "rpc.TerwayBackend", HandlerType: (*interface{})(nil), Methods: []grpc.MethodDesc{{MethodName: "GetIPInfo", Handler: func(_ any, _ context.Context, decode func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
++				request := dynamicpb.NewMessage(backendSchema.Messages().ByName("GetInfoRequest"))
++				if err := decode(request); err != nil {
++					return nil, err
++				}
++				if getField(request, 1).String() != "pod" || getField(request, 2).String() != "ns" || getField(request, 3).String() != "sandbox" {
++					return nil, fmt.Errorf("unexpected allocation identity")
++				}
++				queries.Add(1)
++				reply := dynamicpb.NewMessage(backendSchema.Messages().ByName("GetInfoReply"))
++				err := protojson.Unmarshal([]byte(`{"Success":true,"NetConfs":[
++{"IfName":"eth0","BasicInfo":{"PodIP":{"IPv4":"192.0.2.2","IPv6":"fd00:1::2"}},"ENIInfo":{"MAC":"02:00:00:00:00:01","Trunk":true,"Vid":100}},
++{"IfName":"eth1","BasicInfo":{"PodIP":{"IPv4":"192.0.3.2","IPv6":"fd00:2::2"}},"ENIInfo":{"MAC":"02:00:00:00:00:01","Trunk":true,"Vid":200}}]}`), reply)
++				return reply, err
++			}}}}, struct{}{})
++			go func() { _ = backend.Serve(listener) }()
++			t.Cleanup(backend.Stop)
++
++			var mu sync.Mutex
++			var created []*models.EndpointChangeRequest
++			var deleted, checked []string
++			agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				mu.Lock()
++				defer mu.Unlock()
++				w.Header().Set("Content-Type", "application/json")
++				switch r.Method {
++				case http.MethodPut:
++					var ep models.EndpointChangeRequest
++					if err := json.NewDecoder(r.Body).Decode(&ep); err != nil {
++						http.Error(w, err.Error(), http.StatusBadRequest)
++						return
++					}
++					created = append(created, &ep)
++					if tt.failSecondary && ep.ContainerInterfaceName == "eth1" {
++						w.WriteHeader(http.StatusInternalServerError)
++						_, _ = w.Write([]byte(`"injected endpoint failure"`))
++						return
++					}
++					w.WriteHeader(http.StatusCreated)
++					_, _ = w.Write([]byte(`{}`))
++				case http.MethodDelete:
++					deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/v1/endpoint/"))
++				case http.MethodGet:
++					checked = append(checked, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/endpoint/"), "/healthz"))
++					_, _ = w.Write([]byte(`{"overall-health":"OK"}`))
++				}
++			}))
++			t.Cleanup(agent.Close)
++			cli, err := client.NewClient(agent.URL)
++			require.NoError(t, err)
++			p := chainingapi.PluginContext{
++				Logger: hivetest.Logger(t),
++				Args:   &skel.CmdArgs{ContainerID: "sandbox", IfName: "eth0", Netns: fmt.Sprintf("/proc/self/fd/%d", ns.FD())},
++				CniArgs: &cnitypes.ArgsSpec{
++					K8S_POD_NAME: cniTypes.UnmarshallableString("pod"), K8S_POD_NAMESPACE: cniTypes.UnmarshallableString("ns"),
++				},
++				CiliumConf: &models.DaemonConfigurationStatus{},
++				NetConf: &cnitypes.NetConf{TerwayDatapath: true, NetConf: cniTypes.NetConf{CNIVersion: "0.4.0", RawPrevResult: map[string]any{
++					"cniVersion": "0.4.0", "interfaces": []any{map[string]any{"name": "eth0", "sandbox": "sandbox"}},
++					"ips": []any{map[string]any{"version": "4", "address": "192.0.2.2/24", "interface": 0}},
++				}}},
++			}
++			chainer := &terwayChainer{GenericVethChainer: genericveth.GenericVethChainer{
++				UsesEndpointBinding: usesTrunkBinding,
++				ConfigureEndpoint: func(ctx context.Context, scoped chainingapi.PluginContext, ep *models.EndpointChangeRequest) error {
++					return configureEndpointWithBackend(ctx, scoped, ep, "unix://"+socket)
++				},
++			}}
++			result, err := chainer.Add(t.Context(), p, cli)
++			if tt.failSecondary {
++				require.ErrorContains(t, err, "injected endpoint failure")
++				require.Nil(t, result)
++			} else {
++				require.NoError(t, err)
++				require.Len(t, result.Interfaces, 1)
++				require.Equal(t, "eth0", result.Interfaces[0].Name)
++				require.NoError(t, chainer.Check(t.Context(), p, cli))
++			}
++			mu.Lock()
++			defer mu.Unlock()
++			require.Len(t, created, 2)
++			for i, ep := range created {
++				require.Equal(t, fmt.Sprintf("eth%d", i), ep.ContainerInterfaceName)
++				require.Equal(t, i > 0, ep.IsSecondaryInterface)
++				require.Equal(t, int64(parentLink.Attrs().Index), ep.ParentInterfaceIndex)
++				binding, present, err := terway.ParseBinding(func(key string) any { return ep.Properties[key] })
++				require.NoError(t, err)
++				if i == 0 && !tt.primaryTrunk {
++					require.False(t, present)
++				} else {
++					require.True(t, present)
++					require.Equal(t, uint16(100*(i+1)), binding.VLAN)
++				}
++				require.Equal(t, fmt.Sprintf("192.0.%d.2", i+2), ep.Addressing.IPv4)
++				require.Equal(t, fmt.Sprintf("fd00:%d::2", i+1), ep.Addressing.IPv6)
++			}
++			wantQueries := int32(2)
++			if !tt.primaryTrunk {
++				wantQueries = 1
++			}
++			require.Equal(t, wantQueries, queries.Load())
++			ids := []string{endpointid.NewCNIAttachmentID("sandbox", "eth0"), endpointid.NewCNIAttachmentID("sandbox", "eth1")}
++			if tt.failSecondary {
++				require.Equal(t, []string{ids[1], ids[0]}, deleted)
++			} else {
++				require.Equal(t, ids, checked)
++				require.Empty(t, deleted)
++			}
++			require.Equal(t, "eth0", p.Args.IfName)
++		})
++	}
++}
+diff --git a/plugins/cilium-cni/chaining/terway/multinet_test.go b/plugins/cilium-cni/chaining/terway/multinet_test.go
+new file mode 100644
+index 0000000000..11c847e46e
+--- /dev/null
++++ b/plugins/cilium-cni/chaining/terway/multinet_test.go
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package terway
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/containernetworking/cni/pkg/skel"
++	cniTypesVer "github.com/containernetworking/cni/pkg/types/100"
++	"github.com/stretchr/testify/require"
++
++	chainingapi "github.com/cilium/cilium/plugins/cilium-cni/chaining/api"
++)
++
++func TestSelectTrunkInterfaces(t *testing.T) {
++	for _, tt := range []struct {
++		name       string
++		interfaces []containerInterface
++		want       []string
++	}{
++		{name: "ordinary", interfaces: []containerInterface{{name: "eth0"}, {name: "eth1"}}},
++		{name: "single-trunk", interfaces: []containerInterface{{name: "eth0", trunk: true}}, want: []string{"eth0"}},
++		{name: "reversed", interfaces: []containerInterface{{name: "eth1", trunk: true}, {name: "eth0", trunk: true}}, want: []string{"eth0", "eth1"}},
++		{name: "mixed", interfaces: []containerInterface{{name: "eth2"}, {name: "eth1", trunk: true}, {name: "eth0"}}, want: []string{"eth0", "eth1"}},
++		{name: "non-veth-primary", interfaces: []containerInterface{{name: "eth1", trunk: true}}, want: []string{"eth1"}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			require.Equal(t, tt.want, selectInterfaces("eth0", tt.interfaces))
++		})
++	}
++	// The requested primary need not sort before secondary interfaces.
++	require.Equal(t, []string{"net0", "eth1"}, selectInterfaces("net0", []containerInterface{{name: "eth1", trunk: true}, {name: "net0", trunk: true}}))
++}
++
++func TestAddTrunkInterfaces(t *testing.T) {
++	p := chainingapi.PluginContext{Args: &skel.CmdArgs{ContainerID: "sandbox", IfName: "eth0"}}
++	primary := &cniTypesVer.Result{Interfaces: []*cniTypesVer.Interface{{Name: "eth0"}}}
++	var added []string
++	res, err := addInterfaces(p, []string{"eth0", "eth1"}, func(scoped chainingapi.PluginContext, secondary bool) (*cniTypesVer.Result, error) {
++		name := scoped.Args.IfName
++		require.Equal(t, name != "eth0", secondary)
++		require.Equal(t, "sandbox", scoped.Args.ContainerID)
++		require.NotSame(t, p.Args, scoped.Args)
++		added = append(added, name)
++		if name == "eth0" {
++			return primary, nil
++		}
++		return &cniTypesVer.Result{}, nil
++	}, func(string) error {
++		t.Fatal("successful ADD must not roll back")
++		return nil
++	})
++	require.NoError(t, err)
++	require.Same(t, primary, res)
++	require.Equal(t, []string{"eth0", "eth1"}, added)
++	require.Equal(t, "eth0", p.Args.IfName)
++}
++
++func TestAddTrunkInterfacesRollsBackPartialFailure(t *testing.T) {
++	p := chainingapi.PluginContext{Args: &skel.CmdArgs{ContainerID: "sandbox", IfName: "eth0"}}
++	addErr := errors.New("endpoint creation failed")
++	cleanupErr := errors.New("endpoint cleanup failed")
++	var added, removed []string
++	res, err := addInterfaces(p, []string{"eth0", "eth1", "eth2"}, func(scoped chainingapi.PluginContext, _ bool) (*cniTypesVer.Result, error) {
++		added = append(added, scoped.Args.IfName)
++		if scoped.Args.IfName == "eth1" {
++			return nil, addErr
++		}
++		return &cniTypesVer.Result{}, nil
++	}, func(name string) error {
++		removed = append(removed, name)
++		if name == "eth1" {
++			return cleanupErr
++		}
++		return nil
++	})
++	require.Nil(t, res)
++	require.ErrorIs(t, err, addErr)
++	require.ErrorIs(t, err, cleanupErr)
++	require.Equal(t, []string{"eth0", "eth1"}, added)
++	require.Equal(t, []string{"eth1", "eth0"}, removed)
++	require.Equal(t, "eth0", p.Args.IfName)
++}
+diff --git a/plugins/cilium-cni/chaining/terway/terway.go b/plugins/cilium-cni/chaining/terway/terway.go
+index 86a58c8c12..c82de39a50 100644
+--- a/plugins/cilium-cni/chaining/terway/terway.go
++++ b/plugins/cilium-cni/chaining/terway/terway.go
+@@ -34,7 +34,7 @@ const (
+ )
+ 
+ func init() {
+-	chainingapi.Register(name, &genericveth.GenericVethChainer{UsesEndpointBinding: usesTrunkBinding, ConfigureEndpoint: configureEndpoint})
++	chainingapi.Register(name, &terwayChainer{GenericVethChainer: genericveth.GenericVethChainer{UsesEndpointBinding: usesTrunkBinding, ConfigureEndpoint: configureEndpoint}})
+ }
+ 
+ func usesTrunkBinding(peer netlink.Link) bool {
+@@ -42,12 +42,16 @@ func usesTrunkBinding(peer netlink.Link) bool {
+ }
+ 
+ func configureEndpoint(ctx context.Context, p chainingapi.PluginContext, ep *models.EndpointChangeRequest) error {
++	return configureEndpointWithBackend(ctx, p, ep, backendSocket)
++}
++
++func configureEndpointWithBackend(ctx context.Context, p chainingapi.PluginContext, ep *models.EndpointChangeRequest, address string) error {
+ 	if !p.NetConf.TerwayDatapath {
+ 		return fmt.Errorf("Terway trunk veth requires terway-datapath in the CNI configuration")
+ 	}
+ 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+ 	defer cancel()
+-	binding, err := queryBinding(ctx, backendSocket, string(p.CniArgs.K8S_POD_NAMESPACE), string(p.CniArgs.K8S_POD_NAME), p.Args.ContainerID, p.Args.IfName, ep.Addressing)
++	binding, err := queryBinding(ctx, address, string(p.CniArgs.K8S_POD_NAMESPACE), string(p.CniArgs.K8S_POD_NAME), p.Args.ContainerID, p.Args.IfName, ep.Addressing)
+ 	if err != nil {
+ 		return err
+ 	}
+-- 
+2.50.1 (Apple Git-155)
+

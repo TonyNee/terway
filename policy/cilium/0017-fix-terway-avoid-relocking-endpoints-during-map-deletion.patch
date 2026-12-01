@@ -1,0 +1,165 @@
+From 376fe003f8ad5719624f99b4490184fcdbdcbb56 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Tue, 1 Dec 2026 10:11:00 +0800
+Subject: [PATCH 17/17] fix(terway): avoid relocking endpoints during map
+ deletion
+
+Endpoint.Delete holds the endpoint write lock when it calls deleteMaps.
+The Terway VLAN cleanup in lxcmap.DeleteElement reads endpoint identity
+and properties through getters that acquire the same lock, blocking
+endpoint teardown on nodes with the extension enabled.
+
+Pass an epInfoCache captured under the existing lock to map deletion,
+as endpoint regeneration already does for map publication. Preserve
+ordinary and trunk endpoint metadata without changing getter locking.
+
+Cover map deletion under the endpoint lock for ordinary, legacy zero-VLAN,
+trunk and host-namespace endpoints without requiring kernel BPF maps.
+---
+ pkg/endpoint/bpf.go                |   4 +-
+ pkg/endpoint/terway_delete_test.go | 118 +++++++++++++++++++++++++++++
+ 2 files changed, 121 insertions(+), 1 deletion(-)
+ create mode 100644 pkg/endpoint/terway_delete_test.go
+
+diff --git a/pkg/endpoint/bpf.go b/pkg/endpoint/bpf.go
+index 30816e552a..61c2f5b809 100644
+--- a/pkg/endpoint/bpf.go
++++ b/pkg/endpoint/bpf.go
+@@ -866,7 +866,9 @@ func (e *Endpoint) deleteMaps() []error {
+ 	// Remove the endpoint from cilium_lxc. After this point, ip->epID lookups
+ 	// will fail, causing packets to/from the Pod to be dropped in many cases,
+ 	// stopping packet evaluation.
+-	if err := e.lxcMap.DeleteElement(e.getLogger(), e); err != nil {
++	// Delete holds the endpoint lock. Map cleanup must use a snapshot because
++	// the live endpoint's identity and property getters acquire that lock again.
++	if err := e.lxcMap.DeleteElement(e.getLogger(), e.createEpInfoCache("")); err != nil {
+ 		errors = append(errors, err...)
+ 	}
+ 
+diff --git a/pkg/endpoint/terway_delete_test.go b/pkg/endpoint/terway_delete_test.go
+new file mode 100644
+index 0000000000..12a4f1f3d7
+--- /dev/null
++++ b/pkg/endpoint/terway_delete_test.go
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package endpoint
++
++import (
++	"log/slog"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/cilium/hive/hivetest"
++	"github.com/stretchr/testify/require"
++
++	endpointtypes "github.com/cilium/cilium/pkg/endpoint/types"
++	"github.com/cilium/cilium/pkg/identity"
++	"github.com/cilium/cilium/pkg/maps/lxcmap"
++	"github.com/cilium/cilium/pkg/option"
++	"github.com/cilium/cilium/pkg/policy"
++	"github.com/cilium/cilium/pkg/terway"
++)
++
++type deleteEndpointMap struct {
++	lxcmap.Map
++	remove func(lxcmap.EndpointFrontend)
++}
++
++func (m *deleteEndpointMap) DeleteElement(_ *slog.Logger, ep lxcmap.EndpointFrontend) []error {
++	m.remove(ep)
++	return nil
++}
++
++func TestDeleteMapsWithEndpointLocked(t *testing.T) {
++	for _, tt := range []struct {
++		name       string
++		properties map[string]any
++	}{
++		{name: "ordinary"},
++		{name: "legacy-zero-vlan", properties: (terway.Binding{ParentMAC: "02:00:00:00:00:01"}).Properties()},
++		{name: "trunk", properties: (terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01"}).Properties()},
++		{name: "host-namespace", properties: map[string]any{endpointtypes.PropertyAtHostNS: true}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			ep := &Endpoint{
++				ID:               123,
++				ifIndex:          7,
++				parentIfIndex:    2,
++				IPv4:             netip.MustParseAddr("10.0.0.2"),
++				IPv6:             netip.MustParseAddr("fd00::2"),
++				SecurityIdentity: &identity.Identity{ID: identity.ReservedIdentityInit},
++				Options:          option.NewIntOptions(&EndpointMutableOptionLibrary),
++				desiredPolicy:    policy.NewEndpointPolicyForTest(policy.SelectorSnapshot{}),
++				properties:       tt.properties,
++			}
++			ep.logger.Store(hivetest.Logger(t))
++
++			const stopAfterLXCDelete = "LXC cleanup reached without relocking the endpoint"
++			var frontend lxcmap.EndpointFrontend
++			ep.lxcMap = &deleteEndpointMap{remove: func(f lxcmap.EndpointFrontend) {
++				frontend = f
++				// Exercise the getters used by DP cleanup while the endpoint
++				// remains write-locked, including ordinary endpoint cleanup.
++				frontend.IsAtHostNS()
++				frontend.GetIdentity()
++				getter := frontend.(interface{ GetPropertyValue(string) any })
++				_, _, _ = terway.ParseBinding(getter.GetPropertyValue)
++				// Stop before policy/program map cleanup so this regression test
++				// needs no kernel BPF maps or privileges.
++				panic(stopAfterLXCDelete)
++			}}
++
++			// Match Endpoint.Delete's locking contract. Use a worker so a
++			// regression can be detected and its blocked getter released.
++			ep.unconditionalLock()
++			completed := make(chan struct{})
++			var panicValue any
++			go func() {
++				defer func() {
++					panicValue = recover()
++					close(completed)
++				}()
++				ep.deleteMaps()
++			}()
++			blocked := false
++			select {
++			case <-completed:
++			case <-time.After(5 * time.Second):
++				blocked = true
++			}
++			ep.unlock()
++			if blocked {
++				select {
++				case <-completed:
++				case <-time.After(5 * time.Second):
++					t.Fatal("map deletion did not finish after releasing the endpoint lock")
++				}
++				t.Fatal("map deletion tried to reacquire the endpoint lock")
++			}
++			require.Equal(t, stopAfterLXCDelete, panicValue)
++			require.Equal(t, ep.IsAtHostNS(), frontend.IsAtHostNS())
++			require.Equal(t, ep.GetIdentity(), frontend.GetIdentity())
++			require.Equal(t, ep.GetID(), frontend.GetID())
++			require.Equal(t, ep.GetIfIndex(), frontend.GetIfIndex())
++			if !frontend.IsAtHostNS() {
++				require.Equal(t, ep.GetParentIfIndex(), frontend.GetParentIfIndex())
++			}
++			require.Equal(t, ep.IPv4, frontend.IPv4Address())
++			require.Equal(t, ep.IPv6, frontend.IPv6Address())
++			getter := frontend.(interface{ GetPropertyValue(string) any })
++			binding, present, err := terway.ParseBinding(getter.GetPropertyValue)
++			require.NoError(t, err)
++			want, wantPresent, err := terway.ParseBinding(ep.GetPropertyValue)
++			require.NoError(t, err)
++			require.Equal(t, wantPresent, present)
++			require.Equal(t, want, binding)
++		})
++	}
++}
+-- 
+2.50.1 (Apple Git-155)
+
