@@ -1,4 +1,4 @@
-ARG TERWAY_POLICY_IMAGE=crpi-m73cyoqkgaj4368u.cn-hangzhou.personal.cr.aliyuncs.com/default483925/terway:policy-c929ec95@sha256:8d8a22fd8a06444c8e856d199b0ff6c6bbe3b5bb63ba416c432058acf719cc9a
+ARG TERWAY_POLICY_IMAGE=crpi-m73cyoqkgaj4368u.cn-hangzhou.personal.cr.aliyuncs.com/default483925/terway:policy-61a0a698@sha256:b9f53c4cd1c05880002c0dc2630cf9ef8fef8817cff28820a1c6583738211eb9
 
 FROM --platform=$TARGETPLATFORM ${TERWAY_POLICY_IMAGE} AS policy-dist
 
