@@ -1,0 +1,911 @@
+From 3a4a89412bc58a9b83518309ed6423296869572e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Wed, 2 Dec 2026 20:54:07 +0800
+Subject: [PATCH 20/21] feat(terway): support netkit in the trunk VLAN datapath
+
+---
+ bpf/bpf_terway.c                              |  50 +++-
+ bpf/lib/common.h                              |   5 +
+ bpf/lib/terway.h                              |   5 +-
+ bpf/lib/terway_meta.h                         |  12 +
+ bpf/test-progs/bpf_terway_base.c              |  48 +++-
+ pkg/datapath/loader/terway.go                 |  43 +++-
+ pkg/datapath/loader/terway_privileged_test.go | 220 +++++++++++++++++-
+ pkg/datapath/loader/terway_test.go            |  62 +++++
+ pkg/maps/terwaymap/multinet_test.go           |  70 ++++++
+ pkg/maps/terwaymap/terway.go                  |  46 +++-
+ 10 files changed, 527 insertions(+), 34 deletions(-)
+ create mode 100644 bpf/lib/terway_meta.h
+
+diff --git a/bpf/bpf_terway.c b/bpf/bpf_terway.c
+index 35a1056849..4ae7dc8254 100644
+--- a/bpf/bpf_terway.c
++++ b/bpf/bpf_terway.c
+@@ -43,6 +43,7 @@ int terway_egress(struct __ctx_buff *ctx, int ret)
+ 	struct terway_key source_key = { .ifindex = ctx->ifindex };
+ 	const struct terway_value *link, *source, *binding;
+ 	__u16 proto;
++	__u32 token = 0;
+ 	int proceed = -1;
+ 
+ 	/* A POST hook must never turn a policy drop or redirect into a pass.
+@@ -54,10 +55,27 @@ int terway_egress(struct __ctx_buff *ctx, int ret)
+ 		terway_count(TERWAY_NORMALIZE_PIPE);
+ 		proceed = CTX_ACT_OK;
+ 	}
++
++	if (terway_netkit_mode) {
++		token = (ctx->tc_index & TERWAY_TOKEN_MASK) >> TERWAY_TOKEN_SHIFT;
++		ctx->tc_index &= ~TERWAY_TOKEN_MASK;
++	}
+ 	if (!terway_managed_parent(ctx->ifindex))
+-		return proceed;
++		return token ? terway_drop(TERWAY_DROP_BINDING) : proceed;
+ 	terway_count(TERWAY_HOOK_RUN);
+ 	link = map_lookup_elem(&cilium_twvlan, &link_key);
++	if (token) {
++		struct terway_key token_key = {
++			.ifindex = token,
++			.kind = TERWAY_NETKIT_TOKEN,
++		};
++		const struct terway_value *netkit = map_lookup_elem(&cilium_twvlan, &token_key);
++
++		if (!netkit || netkit->token != token ||
++		    (link && link->owner != netkit->owner))
++			return terway_drop(TERWAY_DROP_BINDING);
++		link = netkit;
++	}
+ 	if (skb_load_bytes(ctx, 12, &proto, sizeof(proto)) < 0)
+ 		return terway_drop(TERWAY_DROP_INVALID);
+ 	if (link && (proto == bpf_htons(0x8100) || proto == bpf_htons(0x88a8)))
+@@ -81,8 +99,8 @@ int terway_egress(struct __ctx_buff *ctx, int ret)
+ 		return terway_drop(TERWAY_DROP_BINDING);
+ 	if (link && source && link->owner != source->owner)
+ 		return terway_drop(TERWAY_DROP_BINDING);
+-	/* skb_iif identifies the source endpoint even after Cilium rewrites the
+-	 * source address (SNAT or service reverse NAT). Do not borrow skb->cb or
++	/* skb_iif, or a netkit token assigned before NAT, identifies the source
++	 * endpoint after SNAT or service reverse NAT. Do not borrow skb->cb or
+ 	 * skb->mark: Cilium owns and clears those fields. Address lookup is only
+ 	 * a fallback for traffic without a local endpoint ingress interface.
+ 	 */
+@@ -106,4 +124,30 @@ int terway_egress(struct __ctx_buff *ctx, int ret)
+ 	return proceed;
+ }
+ 
++__section("freplace")
++int terway_from_netkit(struct __ctx_buff *ctx)
++{
++	struct terway_key key = { .ifindex = ctx->ifindex, .kind = TERWAY_LINK };
++	const struct terway_value *binding;
++
++	/* Clear metadata inherited from another local endpoint before assigning
++	 * this packet's source. Ordinary netkit interfaces never gain a token.
++	 */
++	ctx->tc_index &= ~TERWAY_TOKEN_MASK;
++	binding = map_lookup_elem(&cilium_twvlan, &key);
++	if (!binding)
++		return -1;
++	if (!binding->owner || !binding->token || binding->token > TERWAY_TOKEN_MAX)
++		return terway_drop(TERWAY_DROP_BINDING);
++	ctx->tc_index |= binding->token << TERWAY_TOKEN_SHIFT;
++	return -1;
++}
++
++__section("freplace")
++int terway_to_netkit(struct __ctx_buff *ctx)
++{
++	ctx->tc_index &= ~TERWAY_TOKEN_MASK;
++	return -1;
++}
++
+ BPF_LICENSE("Dual BSD/GPL");
+diff --git a/bpf/lib/common.h b/bpf/lib/common.h
+index 965d5a7390..1218cf5700 100644
+--- a/bpf/lib/common.h
++++ b/bpf/lib/common.h
+@@ -280,6 +280,11 @@ enum metric_dir {
+ #define TC_INDEX_F_SKIP_NODEPORT	4
+ #define TC_INDEX_F_SKIP_HEALTH_CHECK	8
+ 
++#include "terway_meta.h"
++_Static_assert(!((TC_INDEX_F_FROM_INGRESS_PROXY | TC_INDEX_F_FROM_EGRESS_PROXY |
++		 TC_INDEX_F_SKIP_NODEPORT | TC_INDEX_F_SKIP_HEALTH_CHECK) &
++		 TERWAY_TOKEN_MASK), "Terway token overlaps Cilium tc_index flags");
++
+ #define CB_DELIVERY_FLAGS_REDIRECT		(1 << 0)
+ #define CB_DELIVERY_FLAGS_FROM_HOST		(1 << 1)
+ #define CB_DELIVERY_FLAGS_FROM_TUNNEL		(1 << 2)
+diff --git a/bpf/lib/terway.h b/bpf/lib/terway.h
+index 7aa03c94eb..31717bfe84 100644
+--- a/bpf/lib/terway.h
++++ b/bpf/lib/terway.h
+@@ -7,6 +7,7 @@
+ #include <bpf/section.h>
+ #include <bpf/api.h>
+ #include "endian.h"
++#include "terway_meta.h"
+ 
+ static long BPF_FUNC(skb_vlan_pop, struct __sk_buff *ctx);
+ static long BPF_FUNC(skb_vlan_push, struct __sk_buff *ctx, __be16 proto, __u16 vlan);
+@@ -14,6 +15,7 @@ static long BPF_FUNC(skb_vlan_push, struct __sk_buff *ctx, __be16 proto, __u16 v
+ enum terway_key_kind {
+ 	TERWAY_PARENT = 0,
+ 	TERWAY_LINK = 1,
++	TERWAY_NETKIT_TOKEN = 2,
+ 	TERWAY_IPV4 = 4,
+ 	TERWAY_IPV6 = 6,
+ };
+@@ -28,7 +30,7 @@ struct terway_value {
+ 	__u32 parent;
+ 	__u32 owner;
+ 	__u16 vlan;
+-	__u16 pad;
++	__u16 token;
+ 	__u8 mac[6];
+ 	__u16 pad2;
+ };
+@@ -72,6 +74,7 @@ static __always_inline void terway_count(__u32 reason)
+  */
+ const volatile __u8 terway_parent_mac[6];
+ const volatile __u8 terway_normalize_pipe;
++const volatile __u8 terway_netkit_mode;
+ 
+ static __always_inline bool terway_managed_parent(__u32 ifindex)
+ {
+diff --git a/bpf/lib/terway_meta.h b/bpf/lib/terway_meta.h
+new file mode 100644
+index 0000000000..d209948465
+--- /dev/null
++++ b/bpf/lib/terway_meta.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/* Copyright Authors of Cilium */
++
++#pragma once
++
++/* tc_index is a 16-bit skb field. Preserve Cilium's four low flag bits and
++ * carry a node-local, owner-checked token in the remaining bits. This metadata
++ * is consumed at the parent NIC and cleared on delivery to a netkit Pod.
++ */
++#define TERWAY_TOKEN_SHIFT 4
++#define TERWAY_TOKEN_MAX 4095
++#define TERWAY_TOKEN_MASK (TERWAY_TOKEN_MAX << TERWAY_TOKEN_SHIFT)
+diff --git a/bpf/test-progs/bpf_terway_base.c b/bpf/test-progs/bpf_terway_base.c
+index 105189ffdd..32031088d4 100644
+--- a/bpf/test-progs/bpf_terway_base.c
++++ b/bpf/test-progs/bpf_terway_base.c
+@@ -8,6 +8,7 @@
+ const volatile __u32 test_verdict;
+ const volatile __u32 test_nat_source;
+ const volatile __u32 test_tail_call;
++const volatile __u32 test_tc_index;
+ 
+ struct {
+ 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+@@ -43,6 +44,8 @@ int terway_tail(struct __ctx_buff *ctx)
+ __section_entry
+ int cil_to_netdev(struct __ctx_buff *ctx)
+ {
++	if (test_tc_index)
++		ctx->tc_index = test_tc_index;
+ 	if (test_tail_call) {
+ 		tail_call(ctx, &tw_tail, 0);
+ 		return CTX_ACT_DROP;
+@@ -64,10 +67,53 @@ __section("freplace")
+ int terway_observe(struct __ctx_buff *ctx, int ret)
+ {
+ 	__u32 zero = 0;
+-	__u32 result[4] = { ctx->vlan_present, ctx->vlan_tci, ret, ctx->protocol };
++	/* The high bit distinguishes an observed untagged packet from no run. */
++	__u32 result[4] = { ctx->vlan_present, ctx->vlan_tci, ret, 0x10000 | ctx->tc_index };
+ 
+ 	map_update_elem(&tw_observe, &zero, result, 0);
+ 	return -1;
+ }
+ 
++/* A real netkit peer sends packets through a host-device TCX program. Record
++ * the kernel-provided interface metadata rather than synthesizing skb_iif.
++ */
++const volatile __u32 test_netkit_target;
++
++struct {
++	__uint(type, BPF_MAP_TYPE_ARRAY);
++	__type(key, __u32);
++	__uint(value_size, 16);
++	__uint(max_entries, 1);
++} tw_netkit_trace __section_maps_btf;
++
++__section_entry
++int cil_from_container(struct __ctx_buff *ctx)
++{
++	__u32 zero = 0;
++	__u32 result[4] = { ctx->ifindex, ctx->ingress_ifindex, test_netkit_target, ctx->tc_index };
++
++	map_update_elem(&tw_netkit_trace, &zero, result, 0);
++	return redirect(test_netkit_target, 0);
++}
++
++__section_entry
++int cil_to_container(struct __ctx_buff *ctx)
++{
++	__u32 zero = 0;
++	__u32 result[4] = { ctx->ifindex, ctx->ingress_ifindex, 0, ctx->tc_index };
++
++	map_update_elem(&tw_netkit_trace, &zero, result, 0);
++	return test_verdict;
++}
++
++/* Seed metadata before the endpoint PRE hook; userspace test-run contexts
++ * cannot supply tc_index directly.
++ */
++__section("freplace")
++int terway_seed_metadata(struct __ctx_buff *ctx)
++{
++	ctx->tc_index = test_tc_index;
++	return -1;
++}
++
+ BPF_LICENSE("Dual BSD/GPL");
+diff --git a/pkg/datapath/loader/terway.go b/pkg/datapath/loader/terway.go
+index d7f55e9512..4dad894664 100644
+--- a/pkg/datapath/loader/terway.go
++++ b/pkg/datapath/loader/terway.go
+@@ -17,6 +17,7 @@ import (
+ 
+ 	"github.com/cilium/cilium/api/v1/datapathplugins"
+ 	"github.com/cilium/cilium/pkg/bpf"
++	"github.com/cilium/cilium/pkg/datapath/connector"
+ 	ipsectypes "github.com/cilium/cilium/pkg/datapath/linux/ipsec/types"
+ 	"github.com/cilium/cilium/pkg/datapath/linux/probes"
+ 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
+@@ -36,14 +37,16 @@ type terwayPluginOut struct {
+ // The built-in client uses the same prepare/instrument protocol as an external
+ // plugin, without a socket, CRD, or separate process. The registry exposes it
+ // even when Kubernetes-managed datapath plugins are disabled.
+-func newTerwayPlugin(logger *slog.Logger, ipsec ipsectypes.Config, wireguard wgtypes.Config) (terwayPluginOut, error) {
++func newTerwayPlugin(logger *slog.Logger, ipsec ipsectypes.Config, wireguard wgtypes.Config, connectorConfig connector.Config) (terwayPluginOut, error) {
+ 	if !option.Config.EnableTerwayDatapath {
+ 		return terwayPluginOut{}, nil
+ 	}
+ 	if ipsec.Enabled() || wireguard.Enabled() {
+ 		return terwayPluginOut{}, fmt.Errorf("Terway VLAN datapath does not support encrypted host-device paths")
+ 	}
+-	return terwayPluginOut{Plugins: []plugin.Plugin{&terwayPlugin{logger: logger, normalizePipe: option.Config.EnableTCX}}}, nil
++	netkit := connectorConfig.GetOperationalMode().IsNetkit()
++	p := &terwayPlugin{logger: logger, normalizePipe: option.Config.EnableTCX || netkit, netkit: netkit}
++	return terwayPluginOut{Plugins: []plugin.Plugin{p}}, nil
+ }
+ 
+ type terwayPlugin struct {
+@@ -51,6 +54,7 @@ type terwayPlugin struct {
+ 	mu            sync.Mutex
+ 	spec          *ebpf.CollectionSpec
+ 	normalizePipe bool
++	netkit        bool
+ }
+ 
+ func (*terwayPlugin) Name() string { return terway.PluginName }
+@@ -59,18 +63,19 @@ func (*terwayPlugin) AttachmentPolicy() api_v2alpha1.CiliumDatapathPluginAttachm
+ }
+ func (p *terwayPlugin) DeepEqual(other plugin.Plugin) bool { return p == other }
+ 
+-func (*terwayPlugin) PrepareCollection(_ context.Context, req *datapathplugins.PrepareCollectionRequest, _ ...grpc.CallOption) (*datapathplugins.PrepareCollectionResponse, error) {
++func (p *terwayPlugin) PrepareCollection(_ context.Context, req *datapathplugins.PrepareCollectionRequest, _ ...grpc.CallOption) (*datapathplugins.PrepareCollectionResponse, error) {
+ 	resp := &datapathplugins.PrepareCollectionResponse{}
+-	if req.GetAttachmentContext().GetHost() == nil {
+-		return resp, nil
+-	}
+-	for _, hook := range []struct {
++	type hookSpec struct {
+ 		target string
+ 		kind   datapathplugins.HookType
+-	}{
+-		{"cil_from_netdev", datapathplugins.HookType_PRE},
+-		{"cil_to_netdev", datapathplugins.HookType_POST},
+-	} {
++	}
++	var hooks []hookSpec
++	if req.GetAttachmentContext().GetHost() != nil {
++		hooks = []hookSpec{{"cil_from_netdev", datapathplugins.HookType_PRE}, {"cil_to_netdev", datapathplugins.HookType_POST}}
++	} else if p.netkit && req.GetAttachmentContext().GetLxc() != nil {
++		hooks = []hookSpec{{"cil_from_container", datapathplugins.HookType_PRE}, {"cil_to_container", datapathplugins.HookType_PRE}}
++	}
++	for _, hook := range hooks {
+ 		if _, ok := req.GetCollection().GetPrograms()[hook.target]; ok {
+ 			resp.Hooks = append(resp.Hooks, &datapathplugins.PrepareCollectionResponse_HookSpec{Target: hook.target, Type: hook.kind})
+ 		}
+@@ -104,6 +109,9 @@ func (p *terwayPlugin) collectionSpec(ctx context.Context) (*ebpf.CollectionSpec
+ 
+ func (p *terwayPlugin) InstrumentCollection(ctx context.Context, req *datapathplugins.InstrumentCollectionRequest, _ ...grpc.CallOption) (*datapathplugins.InstrumentCollectionResponse, error) {
+ 	iface := req.GetAttachmentContext().GetHost().GetIface().GetName()
++	if lxc := req.GetAttachmentContext().GetLxc(); lxc != nil {
++		iface = lxc.GetIface().GetName()
++	}
+ 	device, err := safenetlink.LinkByName(iface)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("resolve Terway attachment device: %w", err)
+@@ -125,10 +133,23 @@ func (p *terwayPlugin) InstrumentCollection(ctx context.Context, req *datapathpl
+ 		if err := spec.Variables["terway_normalize_pipe"].Set(normalize); err != nil {
+ 			return nil, err
+ 		}
++		var netkit uint8
++		if p.netkit {
++			netkit = 1
++		}
++		if err := spec.Variables["terway_netkit_mode"].Set(netkit); err != nil {
++			return nil, err
++		}
+ 		name := "terway_ingress"
+ 		if hook.GetType() == datapathplugins.HookType_POST {
+ 			name = "terway_egress"
+ 		}
++		if req.GetAttachmentContext().GetLxc() != nil {
++			name = "terway_from_netkit"
++			if hook.GetTarget() == "cil_to_container" {
++				name = "terway_to_netkit"
++			}
++		}
+ 		prog := spec.Programs[name]
+ 		if prog == nil {
+ 			return nil, fmt.Errorf("missing Terway hook %s", name)
+diff --git a/pkg/datapath/loader/terway_privileged_test.go b/pkg/datapath/loader/terway_privileged_test.go
+index 559ae5282a..e7c3253d96 100644
+--- a/pkg/datapath/loader/terway_privileged_test.go
++++ b/pkg/datapath/loader/terway_privileged_test.go
+@@ -12,20 +12,29 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/cilium/ebpf"
++	"github.com/cilium/ebpf/link"
+ 	"github.com/cilium/ebpf/rlimit"
+ 	"github.com/cilium/hive/hivetest"
++	"github.com/spf13/afero"
+ 	"github.com/stretchr/testify/require"
+ 	"github.com/vishvananda/netlink"
++	"golang.org/x/sys/unix"
+ 	"google.golang.org/grpc"
+ 
+ 	"github.com/cilium/cilium/api/v1/datapathplugins"
+ 	"github.com/cilium/cilium/pkg/bpf"
+ 	"github.com/cilium/cilium/pkg/datapath/config"
++	"github.com/cilium/cilium/pkg/datapath/connector"
++	"github.com/cilium/cilium/pkg/datapath/linux/probes"
++	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
++	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
+ 	plugin "github.com/cilium/cilium/pkg/datapath/plugins/types"
+ 	api_v2alpha1 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2alpha1"
+ 	"github.com/cilium/cilium/pkg/maps/terwaymap"
++	"github.com/cilium/cilium/pkg/netns"
+ 	"github.com/cilium/cilium/pkg/option"
+ 	"github.com/cilium/cilium/pkg/terway"
+ 	"github.com/cilium/cilium/pkg/testutils"
+@@ -63,8 +72,9 @@ func loadTerwayTestSpec(t *testing.T, source string) *ebpf.CollectionSpec {
+ }
+ 
+ type terwayObserver struct {
+-	spec       *ebpf.CollectionSpec
+-	collection *ebpf.Collection
++	spec         *ebpf.CollectionSpec
++	collection   *ebpf.Collection
++	seedMetadata bool
+ }
+ 
+ func (*terwayObserver) Name() string { return "terway_test_observer" }
+@@ -72,7 +82,10 @@ func (*terwayObserver) AttachmentPolicy() api_v2alpha1.CiliumDatapathPluginAttac
+ 	return api_v2alpha1.AttachmentPolicyAlways
+ }
+ func (p *terwayObserver) DeepEqual(other plugin.Plugin) bool { return p == other }
+-func (*terwayObserver) PrepareCollection(_ context.Context, _ *datapathplugins.PrepareCollectionRequest, _ ...grpc.CallOption) (*datapathplugins.PrepareCollectionResponse, error) {
++func (p *terwayObserver) PrepareCollection(_ context.Context, _ *datapathplugins.PrepareCollectionRequest, _ ...grpc.CallOption) (*datapathplugins.PrepareCollectionResponse, error) {
++	if p.seedMetadata {
++		return &datapathplugins.PrepareCollectionResponse{Hooks: []*datapathplugins.PrepareCollectionResponse_HookSpec{{Target: "cil_to_container", Type: datapathplugins.HookType_PRE, Constraints: []*datapathplugins.PrepareCollectionResponse_HookSpec_OrderingConstraint{{Order: datapathplugins.PrepareCollectionResponse_HookSpec_OrderingConstraint_BEFORE, Plugin: terway.PluginName}}}}}, nil
++	}
+ 	return &datapathplugins.PrepareCollectionResponse{Hooks: []*datapathplugins.PrepareCollectionResponse_HookSpec{{Target: "cil_to_netdev", Type: datapathplugins.HookType_POST, Constraints: []*datapathplugins.PrepareCollectionResponse_HookSpec_OrderingConstraint{{Order: datapathplugins.PrepareCollectionResponse_HookSpec_OrderingConstraint_AFTER, Plugin: "terway_vlan"}}}}}, nil
+ }
+ func (p *terwayObserver) InstrumentCollection(_ context.Context, req *datapathplugins.InstrumentCollectionRequest, _ ...grpc.CallOption) (*datapathplugins.InstrumentCollectionResponse, error) {
+@@ -83,14 +96,18 @@ func (p *terwayObserver) InstrumentCollection(_ context.Context, req *datapathpl
+ 	}
+ 	defer target.Close()
+ 	spec := p.spec.Copy()
+-	prog := spec.Programs["terway_observe"]
++	name := "terway_observe"
++	if p.seedMetadata {
++		name = "terway_seed_metadata"
++	}
++	prog := spec.Programs[name]
+ 	prog.AttachTarget, prog.AttachTo = target, hook.AttachTarget.SubprogName
+-	spec.Programs = map[string]*ebpf.ProgramSpec{"terway_observe": prog}
++	spec.Programs = map[string]*ebpf.ProgramSpec{name: prog}
+ 	p.collection, err = ebpf.NewCollection(spec)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if err := p.collection.Programs["terway_observe"].Pin(hook.PinPath); err != nil {
++	if err := p.collection.Programs[name].Pin(hook.PinPath); err != nil {
+ 		return nil, err
+ 	}
+ 	return &datapathplugins.InstrumentCollectionResponse{}, nil
+@@ -101,11 +118,14 @@ type terwayTestPrograms struct {
+ 	observer    *terwayObserver
+ 	parent, pod uint32
+ 	store       *terwaymap.Store
++	plugin      *terwayPlugin
+ }
+ 
+ type terwayTestOptions struct {
+ 	normalizePipe bool
+ 	tailCall      bool
++	netkit        bool
++	tcIndex       uint32
+ }
+ 
+ func newTerwayTestPrograms(t *testing.T, verdict uint32, source [4]byte, options ...terwayTestOptions) terwayTestPrograms {
+@@ -134,7 +154,7 @@ func newTerwayTestPrograms(t *testing.T, verdict uint32, source [4]byte, options
+ 		return uint32(d.Attrs().Index)
+ 	}
+ 	parent, pod := createLink("tw-parent"), createLink("tw-pod")
+-	require.NoError(t, store.Upsert(1, pod, parent, []netip.Addr{netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("fd00::2")}, terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01"}, nil))
++	require.NoError(t, store.Upsert(1, pod, parent, []netip.Addr{netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("fd00::2")}, terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01", Netkit: opts.netkit}, nil))
+ 	spec := loadTerwayTestSpec(t, "test-progs/bpf_terway_base.c")
+ 	observer := &terwayObserver{spec: spec.Copy()}
+ 	t.Cleanup(func() {
+@@ -143,12 +163,15 @@ func newTerwayTestPrograms(t *testing.T, verdict uint32, source [4]byte, options
+ 		}
+ 	})
+ 	delete(spec.Programs, "terway_observe")
++	delete(spec.Programs, "terway_seed_metadata")
+ 	require.NoError(t, spec.Variables["test_verdict"].Set(verdict))
++	require.NoError(t, spec.Variables["test_tc_index"].Set(opts.tcIndex))
++	require.NoError(t, spec.Variables["test_netkit_target"].Set(parent))
+ 	require.NoError(t, spec.Variables["test_nat_source"].Set(binary.NativeEndian.Uint32(source[:])))
+ 	if opts.tailCall {
+ 		require.NoError(t, spec.Variables["test_tail_call"].Set(uint32(1)))
+ 	}
+-	p := &terwayPlugin{logger: logger, spec: loadTerwayTestSpec(t, "bpf_terway.c"), normalizePipe: opts.normalizePipe}
++	p := &terwayPlugin{logger: logger, spec: loadTerwayTestSpec(t, "bpf_terway.c"), normalizePipe: opts.normalizePipe, netkit: opts.netkit}
+ 	plugins := plugin.Plugins{p.Name(): p, observer.Name(): observer}
+ 	tmp := testutils.TempBPFFS(t)
+ 	l := newBPFCollectionLoader(true, filepath.Join(tmp, "operations"))
+@@ -160,7 +183,7 @@ func newTerwayTestPrograms(t *testing.T, verdict uint32, source [4]byte, options
+ 	require.NoError(t, commit())
+ 	cleanup()
+ 	t.Cleanup(base.Close)
+-	return terwayTestPrograms{base: base, observer: observer, parent: parent, pod: pod, store: store}
++	return terwayTestPrograms{base: base, observer: observer, parent: parent, pod: pod, store: store, plugin: p}
+ }
+ 
+ func TestPrivilegedTerwayEgress(t *testing.T) {
+@@ -337,3 +360,182 @@ func TestPrivilegedTerwayIngress(t *testing.T) {
+ 		require.Equal(t, frame, out)
+ 	})
+ }
++
++// Exercise real netkit peer and host TCX attachments. In particular, NAT must
++// not lose the endpoint's VLAN when its IP no longer matches the address map.
++func TestPrivilegedTerwayNetkitTCX(t *testing.T) {
++	testutils.PrivilegedTest(t)
++	if err := probes.HaveNetkit(); err != nil {
++		t.Skipf("netkit unavailable: %v", err)
++	}
++	if err := probes.HaveTCX(); err != nil {
++		t.Skipf("TCX unavailable: %v", err)
++	}
++	for _, mode := range []connector.Mode{connector.ModeNetkit, connector.ModeNetkitL2} {
++		for _, family := range []int{4, 6} {
++			for _, nat := range []bool{false, true} {
++				t.Run(fmt.Sprintf("%s/IPv%d/NAT-%v", mode, family, nat), func(t *testing.T) {
++					var source [4]byte
++					if nat {
++						source = [4]byte{192, 0, 2, 1}
++					}
++					p := newTerwayTestPrograms(t, 0, source, terwayTestOptions{normalizePipe: true, netkit: true})
++					ns, err := netns.New()
++					require.NoError(t, err)
++					t.Cleanup(func() { _ = ns.Close() })
++					pair, err := connector.NewLinkPair(hivetest.Logger(t), mode, connector.LinkConfig{
++						HostIfName: "tw-netkit", PeerIfName: "eth0", PeerNamespace: ns, DeviceMTU: 1500,
++					}, sysctl.NewDirectSysctl(afero.NewOsFs(), "/proc"))
++					require.NoError(t, err)
++					t.Cleanup(func() { _ = pair.Delete() })
++					primary := pair.GetHostLink()
++					require.NoError(t, p.store.Upsert(1, uint32(primary.Attrs().Index), p.parent,
++						[]netip.Addr{netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("fd00::2")},
++						terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01", Netkit: true}, nil))
++					parent, err := netlink.LinkByIndex(int(p.parent))
++					require.NoError(t, err)
++					require.NoError(t, netlink.LinkSetUp(parent))
++					links := testutils.TempBPFFS(t)
++					require.NoError(t, attachSKBProgram(hivetest.Logger(t), parent, p.base.Programs["cil_to_netdev"], "cil_to_netdev", links, netlink.HANDLE_MIN_EGRESS, true))
++					// Load the netkit entrypoint through the same plugin dispatcher
++					// used by actual endpoint reloads, with the LXC attachment context.
++					spec := loadTerwayTestSpec(t, "test-progs/bpf_terway_base.c")
++					require.NoError(t, spec.Variables["test_netkit_target"].Set(p.parent))
++					spec.Programs = map[string]*ebpf.ProgramSpec{"cil_from_container": spec.Programs["cil_from_container"]}
++					loader := newBPFCollectionLoader(true, filepath.Join(links, "operations"))
++					endpoint, commit, cleanup, err := loader.Load(t.Context(), hivetest.Logger(t), spec, &bpf.CollectionOptions{}, &config.Config{Plugins: plugin.Plugins{p.plugin.Name(): p.plugin}}, &datapathplugins.AttachmentContext{Context: &datapathplugins.AttachmentContext_Lxc{Lxc: &datapathplugins.AttachmentContext_LXC{Iface: &datapathplugins.AttachmentContext_InterfaceInfo{Name: primary.Attrs().Name}}}}, filepath.Join(links, "endpoint-plugins"))
++					require.NoError(t, maybeReportVerifierError(err))
++					require.NoError(t, commit())
++					cleanup()
++					t.Cleanup(endpoint.Close)
++					attached, err := link.AttachNetkit(link.NetkitOptions{Program: endpoint.Programs["cil_from_container"], Interface: primary.Attrs().Index, Attach: ebpf.AttachNetkitPeer})
++					require.NoError(t, err)
++					t.Cleanup(func() { _ = attached.Close() })
++					require.NoError(t, ns.Do(func() error {
++						peer, err := safenetlink.LinkByName("eth0")
++						if err != nil {
++							return err
++						}
++						cidr, target := "10.0.0.2/32", "198.51.100.1"
++						bits := 32
++						if family == 6 {
++							cidr, target, bits = "fd00::2/128", "fd00:dead::1", 128
++						}
++						addr, err := netlink.ParseAddr(cidr)
++						if err != nil {
++							return err
++						}
++						addr.Flags = unix.IFA_F_NODAD
++						if err := netlink.AddrAdd(peer, addr); err != nil {
++							return err
++						}
++						if err := netlink.LinkSetUp(peer); err != nil {
++							return err
++						}
++						route := &netlink.Route{LinkIndex: peer.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: &net.IPNet{IP: net.ParseIP(target), Mask: net.CIDRMask(bits, bits)}}
++						if mode.IsLayer2() {
++							if err := netlink.NeighAdd(&netlink.Neigh{LinkIndex: peer.Attrs().Index, IP: net.ParseIP(target), HardwareAddr: primary.Attrs().HardwareAddr, State: netlink.NUD_PERMANENT}); err != nil {
++								return err
++							}
++						}
++						if err := netlink.RouteAdd(route); err != nil {
++							return err
++						}
++						conn, err := net.DialUDP(fmt.Sprintf("udp%d", family), &net.UDPAddr{IP: addr.IP}, &net.UDPAddr{IP: net.ParseIP(target), Port: 8080})
++						if err != nil {
++							return err
++						}
++						defer conn.Close()
++						_, err = conn.Write([]byte("terway-netkit"))
++						return err
++					}))
++					var observed [4]uint32
++					require.Eventually(t, func() bool {
++						return p.observer.collection.Maps["tw_observe"].Lookup(uint32(0), &observed) == nil && observed[0] == 1 && observed[1]&0xfff == 42
++					}, time.Second, 10*time.Millisecond, "netkit packet must carry the endpoint VLAN at TCX egress")
++					var trace [4]uint32
++					require.NoError(t, endpoint.Maps["tw_netkit_trace"].Lookup(uint32(0), &trace))
++					require.Equal(t, uint32(primary.Attrs().Index), trace[0])
++					require.NotZero(t, trace[3]>>4, "assign endpoint identity before source-address translation")
++					require.Zero(t, observed[3]&0xffff, "consume the token at parent egress")
++					require.Equal(t, uint32(0), observed[2], "TCX must preserve the pass verdict")
++				})
++			}
++		}
++	}
++}
++
++func TestPrivilegedTerwayNetkitMetadata(t *testing.T) {
++	testutils.PrivilegedTest(t)
++	for _, tt := range []struct {
++		name                          string
++		token                         uint32
++		remove, wrongParent, conflict bool
++		want                          uint32
++	}{
++		{name: "NAT-source-with-token", token: 1},
++		{name: "ordinary-source-without-token"},
++		{name: "unknown-token", token: 4095, want: 2},
++		{name: "deleted-token", token: 1, remove: true, want: 2},
++		{name: "wrong-parent", token: 1, wrongParent: true, want: 2},
++		{name: "conflicting-source-owner", token: 1, conflict: true, want: 2},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			p := newTerwayTestPrograms(t, 0, [4]byte{192, 0, 2, 1}, terwayTestOptions{netkit: true, tcIndex: (tt.token << 4) | 5})
++			if tt.remove {
++				require.NoError(t, p.store.Delete(1))
++			}
++			if tt.wrongParent || tt.conflict {
++				binding := terway.Binding{VLAN: 43, ParentMAC: "02:00:00:00:00:01"}
++				require.NoError(t, p.store.Upsert(2, p.pod+100, p.parent, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, binding, nil))
++				if tt.wrongParent {
++					binding.VLAN, binding.Netkit = 42, true
++					require.NoError(t, p.store.Upsert(1, p.pod, p.parent+100, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, binding, nil))
++				}
++			}
++			ret, _ := p.run(t, "cil_to_netdev", testFrame(0x0800, false), 0)
++			require.Equal(t, tt.want, ret)
++			if tt.want == 0 {
++				var observed [4]uint32
++				require.NoError(t, p.observer.collection.Maps["tw_observe"].Lookup(uint32(0), &observed))
++				require.Equal(t, uint32(0x10005), observed[3], "preserve Cilium flags and consume only the token")
++				if tt.token == 0 {
++					require.Zero(t, observed[0], "ordinary packets must remain untagged")
++				} else {
++					require.Equal(t, uint32(42), observed[1]&0xfff)
++				}
++			}
++		})
++	}
++}
++
++func TestPrivilegedTerwayNetkitDeliveryClearsToken(t *testing.T) {
++	testutils.PrivilegedTest(t)
++	p := newTerwayTestPrograms(t, 0, [4]byte{}, terwayTestOptions{netkit: true})
++	spec := loadTerwayTestSpec(t, "test-progs/bpf_terway_base.c")
++	require.NoError(t, spec.Variables["test_tc_index"].Set(uint32((1<<4)|5)))
++	seed := &terwayObserver{spec: spec.Copy(), seedMetadata: true}
++	t.Cleanup(func() {
++		if seed.collection != nil {
++			seed.collection.Close()
++		}
++	})
++	spec.Programs = map[string]*ebpf.ProgramSpec{"cil_to_container": spec.Programs["cil_to_container"]}
++	pins := testutils.TempBPFFS(t)
++	loader := newBPFCollectionLoader(true, filepath.Join(pins, "operations"))
++	endpoint, commit, cleanup, err := loader.Load(t.Context(), hivetest.Logger(t), spec, &bpf.CollectionOptions{},
++		&config.Config{Plugins: plugin.Plugins{p.plugin.Name(): p.plugin, seed.Name(): seed}},
++		&datapathplugins.AttachmentContext{Context: &datapathplugins.AttachmentContext_Lxc{Lxc: &datapathplugins.AttachmentContext_LXC{
++			Iface: &datapathplugins.AttachmentContext_InterfaceInfo{Name: "tw-pod"},
++		}}}, filepath.Join(pins, "endpoint-plugins"))
++	require.NoError(t, maybeReportVerifierError(err))
++	t.Cleanup(endpoint.Close)
++	require.NoError(t, commit())
++	cleanup()
++	ret, _, err := endpoint.Programs["cil_to_container"].Test(testFrame(0x0800, false))
++	require.NoError(t, err)
++	require.Zero(t, ret)
++	var trace [4]uint32
++	require.NoError(t, endpoint.Maps["tw_netkit_trace"].Lookup(uint32(0), &trace))
++	require.Equal(t, uint32(5), trace[3], "clear token before delivery while preserving Cilium flags")
++}
+diff --git a/pkg/datapath/loader/terway_test.go b/pkg/datapath/loader/terway_test.go
+index d87a3a947b..844943eb9e 100644
+--- a/pkg/datapath/loader/terway_test.go
++++ b/pkg/datapath/loader/terway_test.go
+@@ -6,9 +6,13 @@ package loader
+ import (
+ 	"testing"
+ 
++	"github.com/cilium/hive/hivetest"
+ 	"github.com/stretchr/testify/require"
+ 
+ 	"github.com/cilium/cilium/api/v1/datapathplugins"
++	"github.com/cilium/cilium/pkg/datapath/connector"
++	connectorfake "github.com/cilium/cilium/pkg/datapath/connector/fake"
++	"github.com/cilium/cilium/pkg/option"
+ )
+ 
+ func TestTerwayHookSelection(t *testing.T) {
+@@ -35,3 +39,61 @@ func TestTerwayHookSelection(t *testing.T) {
+ 		require.Equal(t, datapathplugins.HookType_POST, resp.Hooks[1].Type)
+ 	}
+ }
++
++type terwayTestEncryption bool
++
++func (c terwayTestEncryption) Enabled() bool                                       { return bool(c) }
++func (terwayTestEncryption) UseCiliumInternalIP() bool                             { return false }
++func (terwayTestEncryption) DNSProxyInsecureSkipTransparentModeCheckEnabled() bool { return false }
++
++func TestTerwayConnectorMode(t *testing.T) {
++	old := option.Config
++	t.Cleanup(func() { option.Config = old })
++	for _, tt := range []struct {
++		name                    string
++		configured, operational connector.Mode
++		tcx                     bool
++		want                    bool
++	}{
++		{name: "legacy-tc", configured: connector.ModeVeth, operational: connector.ModeVeth},
++		{name: "veth-tcx", configured: connector.ModeVeth, operational: connector.ModeVeth, tcx: true, want: true},
++		{name: "netkit", configured: connector.ModeNetkit, operational: connector.ModeNetkit, want: true},
++		{name: "netkit-l2", configured: connector.ModeNetkitL2, operational: connector.ModeNetkitL2, want: true},
++		{name: "auto-netkit", configured: connector.ModeAuto, operational: connector.ModeNetkit, want: true},
++		{name: "auto-veth", configured: connector.ModeAuto, operational: connector.ModeVeth},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			option.Config = &option.DaemonConfig{EnableTerwayDatapath: true, EnableTCX: tt.tcx}
++			out, err := newTerwayPlugin(hivetest.Logger(t), terwayTestEncryption(false), terwayTestEncryption(false), connectorfake.NewConfig(tt.configured, tt.operational))
++			require.NoError(t, err)
++			require.Len(t, out.Plugins, 1)
++			p := out.Plugins[0].(*terwayPlugin)
++			require.Equal(t, tt.want, p.normalizePipe)
++			require.Equal(t, tt.operational.IsNetkit(), p.netkit)
++		})
++	}
++}
++
++func TestTerwayNetkitEndpointHooks(t *testing.T) {
++	for _, netkit := range []bool{false, true} {
++		p := &terwayPlugin{netkit: netkit}
++		req := &datapathplugins.PrepareCollectionRequest{
++			Collection: &datapathplugins.PrepareCollectionRequest_CollectionSpec{Programs: map[string]*datapathplugins.PrepareCollectionRequest_CollectionSpec_ProgramSpec{
++				"cil_from_container": {}, "cil_to_container": {}, "cil_from_netdev": {},
++			}},
++			AttachmentContext: &datapathplugins.AttachmentContext{Context: &datapathplugins.AttachmentContext_Lxc{Lxc: &datapathplugins.AttachmentContext_LXC{}}},
++		}
++		resp, err := p.PrepareCollection(t.Context(), req)
++		require.NoError(t, err)
++		if !netkit {
++			require.Empty(t, resp.Hooks)
++			continue
++		}
++		require.Len(t, resp.Hooks, 2)
++		require.Equal(t, "cil_from_container", resp.Hooks[0].Target)
++		require.Equal(t, "cil_to_container", resp.Hooks[1].Target)
++		for _, hook := range resp.Hooks {
++			require.Equal(t, datapathplugins.HookType_PRE, hook.Type)
++		}
++	}
++}
+diff --git a/pkg/maps/terwaymap/multinet_test.go b/pkg/maps/terwaymap/multinet_test.go
+index 1ad2c93724..d1591988f3 100644
+--- a/pkg/maps/terwaymap/multinet_test.go
++++ b/pkg/maps/terwaymap/multinet_test.go
+@@ -4,6 +4,8 @@
+ package terwaymap
+ 
+ import (
++	"errors"
++	"maps"
+ 	"net/netip"
+ 	"testing"
+ 
+@@ -42,3 +44,71 @@ func TestMultiInterfaceBindings(t *testing.T) {
+ 	require.NoError(t, s.Delete(2))
+ 	require.Empty(t, backend.entries)
+ }
++
++func TestNetkitTokens(t *testing.T) {
++	s, backend := newTestStore()
++	binding := testBinding
++	binding.Netkit = true
++	for i := uint32(1); i <= 2; i++ {
++		require.NoError(t, s.Upsert(i, 10+i, 2, []netip.Addr{netip.AddrFrom4([4]byte{10, 0, 0, byte(i)})}, binding, nil))
++	}
++	first := backend.entries[Key{IfIndex: 11, Kind: Link}]
++	second := backend.entries[Key{IfIndex: 12, Kind: Link}]
++	require.NotZero(t, first.Token)
++	require.NotEqual(t, first.Token, second.Token)
++	require.Equal(t, first, backend.entries[Key{IfIndex: uint32(first.Token), Kind: NetkitToken}])
++	// Re-publication/restoration retains the token, even with the same VLAN.
++	require.NoError(t, s.Upsert(2, 12, 2, testIPs, binding, nil))
++	require.Equal(t, second.Token, backend.entries[Key{IfIndex: 12, Kind: Link}].Token)
++	require.NoError(t, s.Delete(1))
++	require.NotContains(t, backend.entries, Key{IfIndex: uint32(first.Token), Kind: NetkitToken})
++	require.Equal(t, second, backend.entries[Key{IfIndex: uint32(second.Token), Kind: NetkitToken}])
++	require.NoError(t, s.Delete(2))
++	require.Empty(t, backend.entries)
++}
++
++func TestNetkitTokenCapacityAndRollback(t *testing.T) {
++	s, backend := newTestStore()
++	binding := testBinding
++	binding.Netkit = true
++	for token := uint32(1); token <= MaxNetkitTokens; token++ {
++		backend.entries[Key{IfIndex: token, Kind: NetkitToken}] = Value{Parent: 2, Owner: token + 1, Token: uint16(token), VLAN: 42, MAC: [6]byte{2, 0, 0, 0, 0, 1}}
++	}
++	before := maps.Clone(backend.entries)
++	require.ErrorContains(t, s.Upsert(1, 11, 2, testIPs, binding, nil), "capacity exceeded")
++	require.Equal(t, before, backend.entries)
++	delete(backend.entries, Key{IfIndex: 37, Kind: NetkitToken})
++	before = maps.Clone(backend.entries)
++	require.Error(t, s.Upsert(1, 11, 2, testIPs, binding, func() error { return errors.New("publication failed") }))
++	require.Equal(t, before, backend.entries)
++	require.NoError(t, s.Upsert(1, 11, 2, testIPs, binding, nil))
++	require.Equal(t, uint16(37), backend.entries[Key{IfIndex: 11, Kind: Link}].Token)
++}
++
++func TestNetkitTokenCleanupAndReuse(t *testing.T) {
++	s, backend := newTestStore()
++	binding := testBinding
++	binding.Netkit = true
++	require.NoError(t, s.Upsert(1, 11, 2, testIPs, binding, nil))
++	token := backend.entries[Key{IfIndex: 11, Kind: Link}].Token
++	// Dual-stack GC keeps identity until the last address is removed.
++	require.NoError(t, s.DeleteAddress(2, testIPs[0], 1, nil))
++	require.Contains(t, backend.entries, Key{IfIndex: uint32(token), Kind: NetkitToken})
++	for _, ip := range testIPs[1:] {
++		require.NoError(t, s.DeleteAddress(2, ip, 1, nil))
++	}
++	require.Empty(t, backend.entries)
++	require.NoError(t, s.Upsert(2, 12, 2, testIPs, binding, nil))
++	require.Equal(t, token, backend.entries[Key{IfIndex: 12, Kind: Link}].Token)
++	require.NoError(t, s.Delete(1))
++	require.Equal(t, uint32(2), backend.entries[Key{IfIndex: uint32(token), Kind: NetkitToken}].Owner)
++	require.NoError(t, s.Reconcile(func(Key, Value) bool { return false }))
++	require.Empty(t, backend.entries)
++	// Existing veth and ordinary endpoints allocate no netkit tokens.
++	binding.Netkit = false
++	require.NoError(t, s.Upsert(3, 13, 2, testIPs, binding, nil))
++	for key, value := range backend.entries {
++		require.NotEqual(t, NetkitToken, int(key.Kind))
++		require.Zero(t, value.Token)
++	}
++}
+diff --git a/pkg/maps/terwaymap/terway.go b/pkg/maps/terwaymap/terway.go
+index 4021ae2e00..b09c25dcb4 100644
+--- a/pkg/maps/terwaymap/terway.go
++++ b/pkg/maps/terwaymap/terway.go
+@@ -23,18 +23,22 @@ import (
+ )
+ 
+ const (
+-	MapName      = "cilium_twvlan"
+-	StatsMapName = "cilium_twstats"
+-	MaxEntries   = 262144
+-	Parent       = 0
+-	Link         = 1
+-	IPv4         = 4
+-	IPv6         = 6
++	MapName         = "cilium_twvlan"
++	StatsMapName    = "cilium_twstats"
++	MaxEntries      = 262144
++	Parent          = 0
++	Link            = 1
++	NetkitToken     = 2
++	MaxNetkitTokens = 4095
++	IPv4            = 4
++	IPv6            = 6
+ )
+ 
+ // Key and Value are shared with bpf/lib/terway.h. Parent entries identify
+ // managed NICs; link entries preserve endpoint identity across NAT; address
+-// entries handle host-originated packets using a Pod source address.
++// entries handle host-originated packets using a Pod source address. Netkit
++// token entries preserve identity when the netkit fast path has no skb_iif.
++// Token occupies former padding, preserving the pinned-map key/value sizes.
+ type Key struct {
+ 	IfIndex uint32
+ 	Kind    uint32
+@@ -45,7 +49,7 @@ type Value struct {
+ 	Parent uint32
+ 	Owner  uint32
+ 	VLAN   uint16
+-	Pad    uint16
++	Token  uint16
+ 	MAC    [6]byte
+ 	Pad2   uint16
+ }
+@@ -160,6 +164,14 @@ func (s *Store) Upsert(owner, ifindex, parent uint32, ips []netip.Addr, binding
+ 		return fmt.Errorf("invalid Terway endpoint identity")
+ 	}
+ 	return s.transaction(func(next map[Key]Value) error {
++		var previousToken uint16
++		for k, v := range next {
++			if k.Kind == NetkitToken && v.Owner == owner && k.IfIndex > 0 && k.IfIndex <= MaxNetkitTokens && uint32(v.Token) == k.IfIndex {
++				if previousToken == 0 || v.Token < previousToken {
++					previousToken = v.Token
++				}
++			}
++		}
+ 		removeOwner(next, owner)
+ 		if binding.VLAN == 0 {
+ 			return nil
+@@ -179,6 +191,22 @@ func (s *Store) Upsert(owner, ifindex, parent uint32, ips []netip.Addr, binding
+ 				delete(next, k)
+ 			}
+ 		}
++		if binding.Netkit {
++			token := uint32(previousToken)
++			_, used := next[Key{IfIndex: token, Kind: NetkitToken}]
++			if token == 0 || token > MaxNetkitTokens || used {
++				for token = 1; token <= MaxNetkitTokens; token++ {
++					if _, used := next[Key{IfIndex: token, Kind: NetkitToken}]; !used {
++						break
++					}
++				}
++			}
++			if token > MaxNetkitTokens {
++				return fmt.Errorf("Terway netkit endpoint token capacity exceeded (%d)", MaxNetkitTokens)
++			}
++			v.Token = uint16(token)
++			next[Key{IfIndex: token, Kind: NetkitToken}] = v
++		}
+ 		next[Key{IfIndex: ifindex, Kind: Link}] = v
+ 		for _, ip := range ips {
+ 			if ip.IsValid() {

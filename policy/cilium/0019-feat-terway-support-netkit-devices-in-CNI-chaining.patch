@@ -1,0 +1,609 @@
+From 6e2fa0e183b020ea3b5141afd0aa0c7f8329dfcb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Wed, 2 Dec 2026 20:53:44 +0800
+Subject: [PATCH 19/21] feat(terway): support netkit devices in CNI chaining
+
+---
+ pkg/endpoint/terway_test.go                   | 14 +++
+ pkg/terway/binding.go                         | 18 +++-
+ pkg/terway/binding_test.go                    | 17 ++++
+ .../chaining/generic-veth/generic-veth.go     | 31 +++---
+ .../generic-veth/generic-veth_test.go         | 42 ++++++++
+ .../chaining/generic-veth/netkit.go           | 96 +++++++++++++++++++
+ .../cilium-cni/chaining/terway/multinet.go    | 17 ++--
+ .../terway/multinet_privileged_test.go        | 76 +++++++++++++--
+ plugins/cilium-cni/chaining/terway/terway.go  |  9 +-
+ 9 files changed, 288 insertions(+), 32 deletions(-)
+ create mode 100644 plugins/cilium-cni/chaining/generic-veth/netkit.go
+
+diff --git a/pkg/endpoint/terway_test.go b/pkg/endpoint/terway_test.go
+index 3d8db53755..74610ba85e 100644
+--- a/pkg/endpoint/terway_test.go
++++ b/pkg/endpoint/terway_test.go
+@@ -54,3 +54,17 @@ func TestLegacyZeroVLANDoesNotRequireTerwayDatapath(t *testing.T) {
+ 	ep := &Endpoint{properties: (terway.Binding{VLAN: 0, ParentMAC: "02:00:00:00:00:01"}).Properties()}
+ 	require.NoError(t, ep.validateTerwayBinding())
+ }
++
++func TestNetkitTrunkBindingRestore(t *testing.T) {
++	want := terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01", Netkit: true}
++	ep := &Endpoint{parentIfIndex: 12345, properties: want.Properties()}
++	raw, err := ep.MarshalJSON()
++	require.NoError(t, err)
++	restored := &Endpoint{}
++	require.NoError(t, restored.UnmarshalJSON(raw))
++	got, present, err := terway.ParseBinding(restored.GetPropertyValue)
++	require.NoError(t, err)
++	require.True(t, present)
++	require.Equal(t, want, got)
++	require.Equal(t, ep.parentIfIndex, restored.parentIfIndex)
++}
+diff --git a/pkg/terway/binding.go b/pkg/terway/binding.go
+index bc6f9ed8e6..cf8f6f6d35 100644
+--- a/pkg/terway/binding.go
++++ b/pkg/terway/binding.go
+@@ -15,6 +15,7 @@ const (
+ 	PluginName        = "terway_vlan"
+ 	VLANProperty      = "terway-vlan-id"
+ 	ParentMACProperty = "terway-parent-mac"
++	NetkitProperty    = "terway-netkit"
+ )
+ 
+ // Binding is persisted in Endpoint properties, which are already part of the
+@@ -22,10 +23,15 @@ const (
+ type Binding struct {
+ 	VLAN      uint16
+ 	ParentMAC string
++	Netkit    bool
+ }
+ 
+ func (b Binding) Properties() map[string]any {
+-	return map[string]any{VLANProperty: strconv.FormatUint(uint64(b.VLAN), 10), ParentMACProperty: b.ParentMAC}
++	properties := map[string]any{VLANProperty: strconv.FormatUint(uint64(b.VLAN), 10), ParentMACProperty: b.ParentMAC}
++	if b.Netkit {
++		properties[NetkitProperty] = true
++	}
++	return properties
+ }
+ 
+ func ParseBinding(get func(string) any) (Binding, bool, error) {
+@@ -46,5 +52,13 @@ func ParseBinding(get func(string) any) (Binding, bool, error) {
+ 	if !ok || err != nil || len(hw) != 6 || hw[0]&1 != 0 {
+ 		return Binding{}, true, fmt.Errorf("invalid Terway parent MAC %q", mac)
+ 	}
+-	return Binding{VLAN: uint16(id), ParentMAC: hw.String()}, true, nil
++	var netkit bool
++	if raw := get(NetkitProperty); raw != nil {
++		var ok bool
++		netkit, ok = raw.(bool)
++		if !ok {
++			return Binding{}, true, fmt.Errorf("%s must be a boolean", NetkitProperty)
++		}
++	}
++	return Binding{VLAN: uint16(id), ParentMAC: hw.String(), Netkit: netkit}, true, nil
+ }
+diff --git a/pkg/terway/binding_test.go b/pkg/terway/binding_test.go
+index f6413206c8..cedb0f5502 100644
+--- a/pkg/terway/binding_test.go
++++ b/pkg/terway/binding_test.go
+@@ -10,6 +10,15 @@ import (
+ )
+ 
+ func TestBindingProperties(t *testing.T) {
++	for _, netkit := range []bool{false, true} {
++		want := Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01", Netkit: netkit}
++		properties := want.Properties()
++		got, present, err := ParseBinding(func(k string) any { return properties[k] })
++		require.NoError(t, err)
++		require.True(t, present)
++		require.Equal(t, want, got)
++	}
++
+ 	for _, id := range []uint16{0, 1, 4094} {
+ 		want := Binding{VLAN: id, ParentMAC: "02:00:00:00:00:01"}
+ 		props := want.Properties()
+@@ -38,3 +47,11 @@ func TestBindingProperties(t *testing.T) {
+ 	})
+ 	require.Error(t, err)
+ }
++
++func TestInvalidNetkitProperty(t *testing.T) {
++	properties := (Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01"}).Properties()
++	properties[NetkitProperty] = "true"
++	_, present, err := ParseBinding(func(k string) any { return properties[k] })
++	require.True(t, present)
++	require.ErrorContains(t, err, "must be a boolean")
++}
+diff --git a/plugins/cilium-cni/chaining/generic-veth/generic-veth.go b/plugins/cilium-cni/chaining/generic-veth/generic-veth.go
+index 80c29a9068..b0c7134df2 100644
+--- a/plugins/cilium-cni/chaining/generic-veth/generic-veth.go
++++ b/plugins/cilium-cni/chaining/generic-veth/generic-veth.go
+@@ -28,6 +28,9 @@ import (
+ )
+ 
+ type GenericVethChainer struct {
++	// AllowNetkit is enabled only by chainers that adopt externally created
++	// netkit pairs. The agent's operational mode must still match the device.
++	AllowNetkit bool
+ 	// InterfaceName selects one container interface when a provider creates
+ 	// several endpoints in a single CNI invocation. Empty keeps legacy discovery.
+ 	InterfaceName string
+@@ -71,7 +74,7 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 	var (
+ 		hostMac, vethHostName, vethLXCMac, vethLXCName, vethIP, vethIPv6 string
+ 		vethHostIdx, peerIndex                                           int
+-		peer                                                             netlink.Link
++		peer, podLink                                                    netlink.Link
+ 	)
+ 
+ 	ns, err := netns.OpenPinned(pluginCtx.Args.Netns)
+@@ -93,19 +96,21 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 				logfields.Interface, link.Attrs(),
+ 			)
+ 
+-			if link.Type() != "veth" || (f.InterfaceName != "" && link.Attrs().Name != f.InterfaceName) {
++			if (link.Type() != "veth" && !(f.AllowNetkit && link.Type() == "netkit")) ||
++				(f.InterfaceName != "" && link.Attrs().Name != f.InterfaceName) {
+ 				continue
+ 			}
++			if f.AllowNetkit {
++				if err := f.validateDeviceMode(link, pluginCtx.CiliumConf); err != nil {
++					return err
++				}
++			}
++			podLink = link
+ 
+ 			vethLXCMac = link.Attrs().HardwareAddr.String()
+ 			vethLXCName = link.Attrs().Name
+ 
+-			veth, ok := link.(*netlink.Veth)
+-			if !ok {
+-				return fmt.Errorf("link %s is not a veth interface", vethHostName)
+-			}
+-
+-			peerIndex, err = netlink.VethPeerIndex(veth)
++			peerIndex, err = ContainerPeerIndex(link)
+ 			if err != nil {
+ 				return fmt.Errorf("unable to retrieve index of veth peer %s: %w", vethHostName, err)
+ 			}
+@@ -185,6 +190,10 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 		return
+ 	}
+ 
++	if err := validateHostPeer(podLink, peer, pluginCtx.CiliumConf); err != nil {
++		return nil, err
++	}
++	layer3 := isNetkitL3(podLink)
+ 	hostMac = peer.Attrs().HardwareAddr.String()
+ 	vethHostName = peer.Attrs().Name
+ 	vethHostIdx = peer.Attrs().Index
+@@ -198,7 +207,7 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 	case vethHostName == "":
+ 		err = errors.New("unable to determine name of veth pair on the host side")
+ 		return
+-	case vethLXCMac == "":
++	case vethLXCMac == "" && !layer3:
+ 		err = errors.New("unable to determine MAC address of veth pair on the container side")
+ 		return
+ 	case vethIP == "" && vethIPv6 == "":
+@@ -233,7 +242,7 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 		DatapathConfiguration: &models.EndpointDatapathConfiguration{
+ 			// aws-cni requires ARP passthrough between Linux and
+ 			// the pod
+-			RequireArpPassthrough: true,
++			RequireArpPassthrough: !layer3,
+ 
+ 			// The route is pointing directly into the veth of the
+ 			// pod, install a host-facing egress program to
+@@ -269,7 +278,7 @@ func (f *GenericVethChainer) Add(ctx context.Context, pluginCtx chainingapi.Plug
+ 		err = fmt.Errorf("unable to create endpoint: %w", err)
+ 		return
+ 	}
+-	if newEp != nil && newEp.Status != nil && newEp.Status.Networking != nil && newEp.Status.Networking.Mac != "" &&
++	if !layer3 && newEp != nil && newEp.Status != nil && newEp.Status.Networking != nil && newEp.Status.Networking.Mac != "" &&
+ 		newEp.Status.Networking.Mac != vethLXCMac {
+ 
+ 		err = ns.Do(func() error {
+diff --git a/plugins/cilium-cni/chaining/generic-veth/generic-veth_test.go b/plugins/cilium-cni/chaining/generic-veth/generic-veth_test.go
+index 32fbc2c096..572666ba1e 100644
+--- a/plugins/cilium-cni/chaining/generic-veth/generic-veth_test.go
++++ b/plugins/cilium-cni/chaining/generic-veth/generic-veth_test.go
+@@ -56,3 +56,45 @@ func TestProviderBindingRequiresInterfaceSelection(t *testing.T) {
+ 		require.False(t, chainer.usesEndpointBinding(peer))
+ 	}
+ }
++
++func TestChainedDeviceMode(t *testing.T) {
++	for _, tt := range []struct {
++		name  string
++		link  netlink.Link
++		mode  models.DatapathMode
++		allow bool
++		valid bool
++	}{
++		{name: "legacy-veth", link: &netlink.Veth{}, valid: true},
++		{name: "veth", link: &netlink.Veth{}, mode: models.DatapathModeVeth, valid: true},
++		{name: "veth-agent-netkit", link: &netlink.Veth{}, mode: models.DatapathModeNetkit, allow: true},
++		{name: "netkit-needs-opt-in", link: &netlink.Netkit{Mode: netlink.NETKIT_MODE_L3}, mode: models.DatapathModeNetkit},
++		{name: "netkit-needs-agent-mode", link: &netlink.Netkit{Mode: netlink.NETKIT_MODE_L3}, allow: true},
++		{name: "netkit", link: &netlink.Netkit{Mode: netlink.NETKIT_MODE_L3}, mode: models.DatapathModeNetkit, allow: true, valid: true},
++		{name: "netkit-l2", link: &netlink.Netkit{Mode: netlink.NETKIT_MODE_L2}, mode: models.DatapathModeNetkitDashL2, allow: true, valid: true},
++		{name: "netkit-agent-l2", link: &netlink.Netkit{Mode: netlink.NETKIT_MODE_L3}, mode: models.DatapathModeNetkitDashL2, allow: true},
++		{name: "netkit-l2-agent-l3", link: &netlink.Netkit{Mode: netlink.NETKIT_MODE_L2}, mode: models.DatapathModeNetkit, allow: true},
++		{name: "unknown-mode", link: &netlink.Netkit{Mode: 99}, mode: models.DatapathModeNetkit, allow: true},
++		{name: "unrelated-device", link: &netlink.Dummy{}, mode: models.DatapathModeVeth, allow: true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			f := &GenericVethChainer{AllowNetkit: tt.allow}
++			err := f.validateDeviceMode(tt.link, &models.DaemonConfigurationStatus{DatapathMode: tt.mode})
++			if tt.valid {
++				require.NoError(t, err)
++			} else {
++				require.Error(t, err)
++			}
++		})
++	}
++}
++
++func TestContainerPeerIndex(t *testing.T) {
++	index, err := ContainerPeerIndex(&netlink.Netkit{LinkAttrs: netlink.LinkAttrs{Name: "eth0", ParentIndex: 42}})
++	require.NoError(t, err)
++	require.Equal(t, 42, index)
++	_, err = ContainerPeerIndex(&netlink.Netkit{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}})
++	require.ErrorContains(t, err, "no primary ifindex")
++	_, err = ContainerPeerIndex(&netlink.Dummy{})
++	require.ErrorContains(t, err, "unsupported container interface")
++}
+diff --git a/plugins/cilium-cni/chaining/generic-veth/netkit.go b/plugins/cilium-cni/chaining/generic-veth/netkit.go
+new file mode 100644
+index 0000000000..c755227cf5
+--- /dev/null
++++ b/plugins/cilium-cni/chaining/generic-veth/netkit.go
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package genericveth
++
++import (
++	"fmt"
++
++	"github.com/vishvananda/netlink"
++
++	"github.com/cilium/cilium/api/v1/models"
++)
++
++// ContainerPeerIndex resolves a host-side device from a container-side veth or
++// netkit peer. Unlike veth, netkit exposes IFLA_LINK directly through rtnetlink.
++func ContainerPeerIndex(link netlink.Link) (int, error) {
++	switch device := link.(type) {
++	case *netlink.Veth:
++		return netlink.VethPeerIndex(device)
++	case *netlink.Netkit:
++		if device.IsPrimary() {
++			return 0, fmt.Errorf("container interface %s is a netkit primary, expected a peer", device.Name)
++		}
++		if device.ParentIndex <= 0 {
++			return 0, fmt.Errorf("netkit peer %s has no primary ifindex", device.Name)
++		}
++		return device.ParentIndex, nil
++	default:
++		return 0, fmt.Errorf("unsupported container interface %s (%s)", link.Attrs().Name, link.Type())
++	}
++}
++
++func isNetkitL3(link netlink.Link) bool {
++	device, ok := link.(*netlink.Netkit)
++	return ok && device.Mode == netlink.NETKIT_MODE_L3
++}
++
++func (f *GenericVethChainer) validateDeviceMode(link netlink.Link, conf *models.DaemonConfigurationStatus) error {
++	var mode models.DatapathMode
++	if conf != nil {
++		mode = conf.DatapathMode
++	}
++	actual := models.DatapathModeVeth
++	if device, ok := link.(*netlink.Netkit); ok {
++		if !f.AllowNetkit {
++			return fmt.Errorf("netkit is not supported by this chainer")
++		}
++		switch device.Mode {
++		case netlink.NETKIT_MODE_L3:
++			actual = models.DatapathModeNetkit
++		case netlink.NETKIT_MODE_L2:
++			actual = models.DatapathModeNetkitDashL2
++		default:
++			return fmt.Errorf("unsupported netkit mode %d", device.Mode)
++		}
++	} else if link.Type() != "veth" {
++		return fmt.Errorf("unsupported container interface type %s", link.Type())
++	}
++	// Empty mode is accepted only for the legacy veth API contract. Netkit
++	// adoption requires an explicit operational mode returned by the agent.
++	if actual == models.DatapathModeVeth && mode == "" {
++		return nil
++	}
++	if mode != actual {
++		return fmt.Errorf("container interface %s uses %s, but cilium-agent uses %q", link.Attrs().Name, actual, mode)
++	}
++	return nil
++}
++
++func validateHostPeer(container, host netlink.Link, conf *models.DaemonConfigurationStatus) error {
++	peer, ok := container.(*netlink.Netkit)
++	if !ok {
++		return nil
++	}
++	primary, ok := host.(*netlink.Netkit)
++	if !ok || !primary.IsPrimary() || primary.ParentIndex != peer.Index || primary.Mode != peer.Mode {
++		return fmt.Errorf("interface %s is not the primary of netkit peer %s", host.Attrs().Name, peer.Name)
++	}
++	if primary.Policy != netlink.NETKIT_POLICY_FORWARD || primary.PeerPolicy != netlink.NETKIT_POLICY_BLACKHOLE {
++		return fmt.Errorf("netkit primary %s has incompatible forwarding policies", primary.Name)
++	}
++	// With endpoint routes, skb metadata must survive host-to-Pod delivery.
++	// Older drivers without scrub attributes are rejected by the agent when
++	// endpoint routes are enabled; validate externally created pairs as well.
++	if primary.SupportsScrub() && (primary.Scrub != netlink.NETKIT_SCRUB_NONE || primary.PeerScrub != netlink.NETKIT_SCRUB_DEFAULT) {
++		return fmt.Errorf("netkit primary %s has incompatible scrub settings", primary.Name)
++	}
++	if conf != nil {
++		for _, link := range []netlink.Link{container, host} {
++			if int64(link.Attrs().Headroom) < conf.DeviceHeadroom || int64(link.Attrs().Tailroom) < conf.DeviceTailroom {
++				return fmt.Errorf("netkit interface %s has insufficient buffer margins", link.Attrs().Name)
++			}
++		}
++	}
++	return nil
++}
+diff --git a/plugins/cilium-cni/chaining/terway/multinet.go b/plugins/cilium-cni/chaining/terway/multinet.go
+index 407eafdb8f..416e90508b 100644
+--- a/plugins/cilium-cni/chaining/terway/multinet.go
++++ b/plugins/cilium-cni/chaining/terway/multinet.go
+@@ -31,8 +31,8 @@ type containerInterface struct {
+ }
+ 
+ // selectInterfaces preserves legacy discovery for ordinary allocations. A DP
+-// trunk Pod needs the primary veth plus every marked trunk veth, independently
+-// of the order returned by netlink. Unrelated secondary interfaces stay alone.
++// trunk Pod needs the primary interface plus every marked trunk interface,
++// independently of netlink order. Unrelated secondary interfaces stay alone.
+ func selectInterfaces(primary string, interfaces []containerInterface) []string {
+ 	hasTrunk := false
+ 	for _, iface := range interfaces {
+@@ -68,11 +68,10 @@ func discoverInterfaces(p chainingapi.PluginContext) ([]string, error) {
+ 			return err
+ 		}
+ 		for _, link := range links {
+-			veth, ok := link.(*netlink.Veth)
+-			if !ok {
++			if link.Type() != "veth" && link.Type() != "netkit" {
+ 				continue
+ 			}
+-			peer, err := netlink.VethPeerIndex(veth)
++			peer, err := genericveth.ContainerPeerIndex(link)
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -124,15 +123,19 @@ func addInterfaces(p chainingapi.PluginContext, names []string,
+ }
+ 
+ func (c *terwayChainer) Add(ctx context.Context, p chainingapi.PluginContext, cli *client.Client) (*cniTypesVer.Result, error) {
++	chainer := c.GenericVethChainer
++	if p.CiliumConf != nil && (p.CiliumConf.DatapathMode == "netkit" || p.CiliumConf.DatapathMode == "netkit-l2") {
++		chainer.InterfaceName = p.Args.IfName
++	}
+ 	if !p.NetConf.TerwayDatapath {
+-		return c.GenericVethChainer.Add(ctx, p, cli)
++		return chainer.Add(ctx, p, cli)
+ 	}
+ 	names, err := discoverInterfaces(p)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("discover Terway interfaces: %w", err)
+ 	}
+ 	if len(names) == 0 {
+-		return c.GenericVethChainer.Add(ctx, p, cli)
++		return chainer.Add(ctx, p, cli)
+ 	}
+ 	return addInterfaces(p, names, func(scoped chainingapi.PluginContext, secondary bool) (*cniTypesVer.Result, error) {
+ 		chainer := c.GenericVethChainer
+diff --git a/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go b/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go
+index 02873672fb..cb704d838a 100644
+--- a/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go
++++ b/plugins/cilium-cni/chaining/terway/multinet_privileged_test.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/cilium/hive/hivetest"
+ 	"github.com/containernetworking/cni/pkg/skel"
+ 	cniTypes "github.com/containernetworking/cni/pkg/types"
++	"github.com/spf13/afero"
+ 	"github.com/stretchr/testify/require"
+ 	"github.com/vishvananda/netlink"
+ 	"google.golang.org/grpc"
+@@ -27,6 +28,10 @@ import (
+ 
+ 	"github.com/cilium/cilium/api/v1/models"
+ 	"github.com/cilium/cilium/pkg/client"
++	"github.com/cilium/cilium/pkg/datapath/connector"
++	"github.com/cilium/cilium/pkg/datapath/linux/probes"
++	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
++	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
+ 	endpointid "github.com/cilium/cilium/pkg/endpoint/id"
+ 	"github.com/cilium/cilium/pkg/netns"
+ 	"github.com/cilium/cilium/pkg/terway"
+@@ -42,19 +47,36 @@ func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
+ 		name          string
+ 		failSecondary bool
+ 		primaryTrunk  bool
++		mode          connector.Mode
++		ordinaryOnly  bool
++		datapathOff   bool
+ 	}{
+ 		{name: "success", primaryTrunk: true},
+ 		{name: "rollback", primaryTrunk: true, failSecondary: true},
+ 		{name: "ordinary-primary"},
++		{name: "netkit/success", mode: connector.ModeNetkit, primaryTrunk: true},
++		{name: "netkit/rollback", mode: connector.ModeNetkit, primaryTrunk: true, failSecondary: true},
++		{name: "netkit/ordinary-primary", mode: connector.ModeNetkit},
++		{name: "netkit/ordinary-only", mode: connector.ModeNetkit, ordinaryOnly: true},
++		{name: "netkit/ordinary-without-DP", mode: connector.ModeNetkit, ordinaryOnly: true, datapathOff: true},
++		{name: "netkit-l2/success", mode: connector.ModeNetkitL2, primaryTrunk: true},
++		{name: "netkit-l2/rollback", mode: connector.ModeNetkitL2, primaryTrunk: true, failSecondary: true},
++		{name: "netkit-l2/ordinary-primary", mode: connector.ModeNetkitL2},
++		{name: "netkit-l2/ordinary-only", mode: connector.ModeNetkitL2, ordinaryOnly: true},
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
++			if tt.mode.IsNetkit() {
++				if err := probes.HaveNetkit(); err != nil {
++					t.Skipf("netkit unavailable: %v", err)
++				}
++			}
+ 			ns, err := netns.New()
+ 			require.NoError(t, err)
+ 			t.Cleanup(func() { _ = ns.Close() })
+ 			parent := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "tw-parent", HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}}}
+ 			require.NoError(t, netlink.LinkAdd(parent))
+ 			t.Cleanup(func() { _ = netlink.LinkDel(parent) })
+-			parentLink, err := netlink.LinkByName("tw-parent")
++			parentLink, err := safenetlink.LinkByName("tw-parent")
+ 			require.NoError(t, err)
+ 			if !tt.primaryTrunk {
+ 				// Supply the ordinary primary's existing source-rule inference
+@@ -74,16 +96,27 @@ func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
+ 			for _, i := range []int{1, 0, 2} {
+ 				name := fmt.Sprintf("eth%d", i)
+ 				host := fmt.Sprintf("tw-host%d", i)
+-				veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: name, PeerNamespace: netlink.NsFd(ns.FD())}
+-				require.NoError(t, netlink.LinkAdd(veth))
+-				t.Cleanup(func() { _ = netlink.LinkDel(veth) })
+-				hostLink, err := netlink.LinkByName(host)
++				if tt.ordinaryOnly && i == 1 {
++					continue
++				}
++				if tt.mode.IsNetkit() {
++					pair, err := connector.NewLinkPair(hivetest.Logger(t), tt.mode, connector.LinkConfig{
++						HostIfName: host, PeerIfName: name, PeerNamespace: ns, DeviceMTU: 1500,
++					}, sysctl.NewDirectSysctl(afero.NewOsFs(), "/proc"))
++					require.NoError(t, err)
++					t.Cleanup(func() { _ = pair.Delete() })
++				} else {
++					veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: name, PeerNamespace: netlink.NsFd(ns.FD())}
++					require.NoError(t, netlink.LinkAdd(veth))
++					t.Cleanup(func() { _ = netlink.LinkDel(veth) })
++				}
++				hostLink, err := safenetlink.LinkByName(host)
+ 				require.NoError(t, err)
+ 				if i == 1 || (i == 0 && tt.primaryTrunk) {
+ 					require.NoError(t, netlink.LinkSetAlias(hostLink, trunkDatapathAlias))
+ 				}
+ 				require.NoError(t, ns.Do(func() error {
+-					link, err := netlink.LinkByName(name)
++					link, err := safenetlink.LinkByName(name)
+ 					if err != nil {
+ 						return err
+ 					}
+@@ -161,13 +194,14 @@ func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
+ 				CniArgs: &cnitypes.ArgsSpec{
+ 					K8S_POD_NAME: cniTypes.UnmarshallableString("pod"), K8S_POD_NAMESPACE: cniTypes.UnmarshallableString("ns"),
+ 				},
+-				CiliumConf: &models.DaemonConfigurationStatus{},
+-				NetConf: &cnitypes.NetConf{TerwayDatapath: true, NetConf: cniTypes.NetConf{CNIVersion: "0.4.0", RawPrevResult: map[string]any{
++				CiliumConf: &models.DaemonConfigurationStatus{DatapathMode: models.DatapathMode(tt.mode)},
++				NetConf: &cnitypes.NetConf{TerwayDatapath: !tt.datapathOff, NetConf: cniTypes.NetConf{CNIVersion: "0.4.0", RawPrevResult: map[string]any{
+ 					"cniVersion": "0.4.0", "interfaces": []any{map[string]any{"name": "eth0", "sandbox": "sandbox"}},
+ 					"ips": []any{map[string]any{"version": "4", "address": "192.0.2.2/24", "interface": 0}},
+ 				}}},
+ 			}
+ 			chainer := &terwayChainer{GenericVethChainer: genericveth.GenericVethChainer{
++				AllowNetkit:         true,
+ 				UsesEndpointBinding: usesTrunkBinding,
+ 				ConfigureEndpoint: func(ctx context.Context, scoped chainingapi.PluginContext, ep *models.EndpointChangeRequest) error {
+ 					return configureEndpointWithBackend(ctx, scoped, ep, "unix://"+socket)
+@@ -185,9 +219,26 @@ func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
+ 			}
+ 			mu.Lock()
+ 			defer mu.Unlock()
+-			require.Len(t, created, 2)
++			wantCount := 2
++			if tt.ordinaryOnly {
++				wantCount = 1
++			}
++			require.Len(t, created, wantCount)
+ 			for i, ep := range created {
+ 				require.Equal(t, fmt.Sprintf("eth%d", i), ep.ContainerInterfaceName)
++				if tt.mode == connector.ModeNetkit {
++					require.Empty(t, ep.Mac)
++					require.Empty(t, ep.HostMac)
++					require.False(t, ep.DatapathConfiguration.RequireArpPassthrough)
++				} else {
++					require.NotEmpty(t, ep.Mac)
++					require.NotEmpty(t, ep.HostMac)
++					require.True(t, ep.DatapathConfiguration.RequireArpPassthrough)
++				}
++				require.True(t, ep.DatapathConfiguration.ExternalIpam)
++				require.True(t, ep.DatapathConfiguration.RequireEgressProg)
++				require.NotNil(t, ep.DatapathConfiguration.RequireRouting)
++				require.False(t, *ep.DatapathConfiguration.RequireRouting)
+ 				require.Equal(t, i > 0, ep.IsSecondaryInterface)
+ 				require.Equal(t, int64(parentLink.Attrs().Index), ep.ParentInterfaceIndex)
+ 				binding, present, err := terway.ParseBinding(func(key string) any { return ep.Properties[key] })
+@@ -197,6 +248,7 @@ func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
+ 				} else {
+ 					require.True(t, present)
+ 					require.Equal(t, uint16(100*(i+1)), binding.VLAN)
++					require.Equal(t, tt.mode.IsNetkit(), binding.Netkit)
+ 				}
+ 				require.Equal(t, fmt.Sprintf("192.0.%d.2", i+2), ep.Addressing.IPv4)
+ 				require.Equal(t, fmt.Sprintf("fd00:%d::2", i+1), ep.Addressing.IPv6)
+@@ -205,8 +257,14 @@ func TestPrivilegedTerwayMultiNetworkAdd(t *testing.T) {
+ 			if !tt.primaryTrunk {
+ 				wantQueries = 1
+ 			}
++			if tt.ordinaryOnly {
++				wantQueries = 0
++			}
+ 			require.Equal(t, wantQueries, queries.Load())
+ 			ids := []string{endpointid.NewCNIAttachmentID("sandbox", "eth0"), endpointid.NewCNIAttachmentID("sandbox", "eth1")}
++			if tt.ordinaryOnly {
++				ids = ids[:1]
++			}
+ 			if tt.failSecondary {
+ 				require.Equal(t, []string{ids[1], ids[0]}, deleted)
+ 			} else {
+diff --git a/plugins/cilium-cni/chaining/terway/terway.go b/plugins/cilium-cni/chaining/terway/terway.go
+index c82de39a50..2fb3ccc933 100644
+--- a/plugins/cilium-cni/chaining/terway/terway.go
++++ b/plugins/cilium-cni/chaining/terway/terway.go
+@@ -29,12 +29,12 @@ import (
+ 
+ const (
+ 	name = "terway-chainer"
+-	// Shared with Terway's host-veth setup, without changing CNI result types.
++	// Shared with Terway's host-device setup, without changing CNI result types.
+ 	trunkDatapathAlias = "terway-trunk-datapath"
+ )
+ 
+ func init() {
+-	chainingapi.Register(name, &terwayChainer{GenericVethChainer: genericveth.GenericVethChainer{UsesEndpointBinding: usesTrunkBinding, ConfigureEndpoint: configureEndpoint}})
++	chainingapi.Register(name, &terwayChainer{GenericVethChainer: genericveth.GenericVethChainer{AllowNetkit: true, UsesEndpointBinding: usesTrunkBinding, ConfigureEndpoint: configureEndpoint}})
+ }
+ 
+ func usesTrunkBinding(peer netlink.Link) bool {
+@@ -47,7 +47,7 @@ func configureEndpoint(ctx context.Context, p chainingapi.PluginContext, ep *mod
+ 
+ func configureEndpointWithBackend(ctx context.Context, p chainingapi.PluginContext, ep *models.EndpointChangeRequest, address string) error {
+ 	if !p.NetConf.TerwayDatapath {
+-		return fmt.Errorf("Terway trunk veth requires terway-datapath in the CNI configuration")
++		return fmt.Errorf("Terway trunk interface requires terway-datapath in the CNI configuration")
+ 	}
+ 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+ 	defer cancel()
+@@ -64,6 +64,9 @@ func configureEndpointWithBackend(ctx context.Context, p chainingapi.PluginConte
+ 	}
+ 	parent := 0
+ 	for _, link := range links {
++		if int64(link.Attrs().Index) == ep.InterfaceIndex && link.Type() == "netkit" {
++			binding.Netkit = true
++		}
+ 		if link.Attrs().HardwareAddr.String() == binding.ParentMAC {
+ 			if parent != 0 {
+ 				return fmt.Errorf("ambiguous parent ENI MAC %s", binding.ParentMAC)

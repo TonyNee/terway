@@ -1,0 +1,100 @@
+From 03eb94bfcb1b6b5815eaf11c5ea3c5f4d78ccb44 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Wed, 2 Dec 2026 20:54:21 +0800
+Subject: [PATCH 21/21] docs(terway): describe netkit chaining and datapath
+ requirements
+
+---
+ .../network/ebpf/terway-datapath.rst          | 61 +++++++++++++++++--
+ 1 file changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/network/ebpf/terway-datapath.rst b/Documentation/network/ebpf/terway-datapath.rst
+index 17a68fcb10..fd58cee7ef 100644
+--- a/Documentation/network/ebpf/terway-datapath.rst
++++ b/Documentation/network/ebpf/terway-datapath.rst
+@@ -35,8 +35,8 @@ when TCX is configured and available on the running kernel.
+ 
+ The initial scope is native, unencrypted routing. VLAN bypass, Egress Gateway,
+ and XDP acceleration are rejected; overlay, encryption, and QinQ are not
+-supported. Netkit device creation and chainer support are separate follow-up
+-work; the hooks operate on the parent NIC and can first be tested with veth.
++supported. Both veth and externally created netkit pairs are supported.
++Netkit device creation remains the responsibility of the primary Terway CNI.
+ 
+ The pinned per-CPU map ``cilium_twstats`` exposes these counter indexes:
+ 
+@@ -71,7 +71,7 @@ Scope and ordinary endpoints
+ ----------------------------
+ 
+ The agent enables the extension at node scope. The primary Terway CNI sets
+-``terway-trunk-datapath`` as the host veth alias only for DP trunk allocations.
++``terway-trunk-datapath`` as the host-device alias only for DP trunk allocations.
+ The Terway chainer recognizes this alias in the existing peer-link lookup and
+ queries the backend only for these interfaces. The alias is kernel interface
+ metadata and does not change CNI result types or packet routing. Ship both CNI
+@@ -86,8 +86,8 @@ continue without VLAN actions when no trunk binding matches.
+ Multi-interface trunk Pods
+ -------------------------
+ 
+-In DP mode the Terway chainer creates an endpoint for the primary veth and each
+-veth marked with the trunk alias. It selects each interface by name and resolves
++In DP mode the Terway chainer creates an endpoint for the primary interface and each
++interface marked with the trunk alias. It selects each interface by name and resolves
+ its own allocation, parent MAC and VLAN. Secondary endpoints use Cilium's
+ secondary-interface identity and separate CEP names. The primary CNI result is
+ preserved, and unmarked secondary interfaces are not added to the extension.
+@@ -96,3 +96,54 @@ An ADD failure removes attempted endpoints in reverse order. DP-mode DEL uses
+ the existing sandbox-scoped batch deletion API, including its offline queue,
+ so all interfaces are cleaned even when the network namespace no longer exists.
+ Sandbox identity prevents a late delete from targeting a replacement Pod.
++
++Netkit chaining
++---------------
++
++The Terway chainer can adopt netkit L3 or L2 pairs. The container device must
++be the peer and its host counterpart the primary. The pair's mode must match
++the agent's operational datapath mode (``netkit`` or ``netkit-l2``); it must
++also provide the device headroom and tailroom reported by the agent. The
++primary uses ``FORWARD`` and the peer ``BLACKHOLE`` as the fallback policy
++until a BPF program is attached. When the
++kernel exposes netkit scrub settings, the primary must use ``SCRUB_NONE``
++and the peer ``SCRUB_DEFAULT``, matching Cilium's connector contract. L3
++endpoints do not require Ethernet MAC addresses or ARP passthrough. The chainer
++preserves Terway's external IPAM and routing configuration.
++
++The existing Cilium netkit prerequisites still apply: a capable kernel and
++BPF host routing, kube-proxy replacement, BPF masquerading when masquerading
++is enabled, and no BPF TPROXY. Endpoint routes additionally require netkit
++scrub support. This integration does not relax those startup checks.
++
++Netkit traffic can reach the parent NIC without an ``ingress_ifindex``.
++Source-IP lookup alone cannot identify the trunk binding after NAT. For
++netkit only, an endpoint PRE hook records a node-local binding token in the
++upper 12 bits of ``skb->tc_index`` before Cilium processes the packet. The
++parent egress POST hook consumes the token and validates its owner, parent,
++and MAC before VLAN processing. Conflicting source bindings are rejected.
++The four low bits remain available for Cilium's proxy and NodePort flags;
++``skb->mark`` and ``skb->cb`` remain unchanged. Endpoint ingress clears token
++bits before delivery. Existing veth hooks do not use these additional hooks
++or metadata.
++
++Only marked trunk netkit bindings allocate tokens and persist the
++``terway-netkit`` endpoint property. Ordinary netkit interfaces do not query
++the Terway backend or receive a token. At most 4095 trunk netkit interfaces
++can have tokens on one node; exhaustion fails endpoint publication without
++partially changing the maps. This limit does not apply to ordinary netkit or
++veth interfaces. Tokens participate in the existing publication rollback,
++restore, owner-scoped deletion, and orphan-address cleanup transactions.
++
++Change datapath mode only on drained nodes and recreate the workloads; do
++not mix existing veth endpoints with a netkit-mode agent. This Cilium change
++does not make Terway create netkit devices or change its configuration.
++Terway must implement that part before a netkit rollout.
++
++``TestPrivilegedTerwayMultiNetworkAdd`` exercises real netkit L3/L2
++namespace discovery, ordinary endpoints, trunk multi-interface allocations,
++and ADD rollback. ``TestPrivilegedTerwayNetkitTCX`` sends real IPv4/IPv6
++packets through a netkit peer and parent TCX attachment, including source
++translation. The test base programs isolate the plugin contract; full
++Cilium Service, policy, routing, offload, restart and migration behavior still
++requires integration testing on the target nodes.
