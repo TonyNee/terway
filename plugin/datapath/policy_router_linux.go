@@ -79,11 +79,16 @@ func generateContCfgForPolicy(cfg *types.SetupConfig, link netlink.Link, mac net
 
 			rules = append(rules, fromContainerRule)
 
+			gateway := cfg.GatewayIP.IPv4
+			if cfg.CiliumDatapath {
+				// Use the veth's permanent neighbor rather than resolving the VPC gateway.
+				gateway = LinkIPNet.IP
+			}
 			routes = append(routes, &netlink.Route{
 				LinkIndex: link.Attrs().Index,
 				Scope:     netlink.SCOPE_UNIVERSE,
 				Dst:       defaultRoute,
-				Gw:        cfg.GatewayIP.IPv4,
+				Gw:        gateway,
 				Flags:     int(netlink.FLAG_ONLINK),
 				Table:     table,
 			})
@@ -128,11 +133,16 @@ func generateContCfgForPolicy(cfg *types.SetupConfig, link netlink.Link, mac net
 
 			rules = append(rules, fromContainerRule)
 
+			gateway := cfg.GatewayIP.IPv6
+			if cfg.CiliumDatapath {
+				// Match the virtual gateway used by the main table and permanent neighbor.
+				gateway = LinkIPNetv6.IP
+			}
 			routes = append(routes, &netlink.Route{
 				LinkIndex: link.Attrs().Index,
 				Scope:     netlink.SCOPE_UNIVERSE,
 				Dst:       defaultRouteIPv6,
-				Gw:        cfg.GatewayIP.IPv6,
+				Gw:        gateway,
 				Flags:     int(netlink.FLAG_ONLINK),
 				Table:     table,
 			})

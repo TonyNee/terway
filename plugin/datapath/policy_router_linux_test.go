@@ -4,9 +4,12 @@ package datapath
 
 import (
 	"context"
+	"io"
 	"net"
+	"net/http"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/AliyunContainerService/terway/plugin/driver/types"
 	"github.com/AliyunContainerService/terway/plugin/driver/utils"
@@ -17,6 +20,7 @@ import (
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -540,6 +544,136 @@ func TestDataPathPolicyRouteMultiNetwork(t *testing.T) {
 		ENIIndex: 0,
 	}, containerNS)
 	assert.NoError(t, err)
+}
+
+func TestDataPathPolicyRouteCiliumMultiNetworkTraffic(t *testing.T) {
+	hostNS, err := testutils.NewNS()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, hostNS.Close())
+		assert.NoError(t, testutils.UnmountNS(hostNS))
+	})
+	podNS, err := testutils.NewNS()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, podNS.Close())
+		assert.NoError(t, testutils.UnmountNS(podNS))
+	})
+
+	var configs []*types.SetupConfig
+	require.NoError(t, hostNS.Do(func(ns.NetNS) error {
+		if err := utils.EnsureHostNsConfig(true, true); err != nil {
+			return err
+		}
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eni"}}); err != nil {
+			return err
+		}
+		eni, err := netlink.LinkByName("eni")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(eni); err != nil {
+			return err
+		}
+		for _, addr := range utils.NewIPNetToMaxMask(&terwayTypes.IPNetSet{IPv4: eth0IPNet, IPv6: eth0IPNetIPv6}) {
+			addr.Flags = unix.IFA_F_NODAD
+			if err := netlink.AddrAdd(eni, addr); err != nil {
+				return err
+			}
+		}
+		for i, name := range []string{"eth0", "eth1"} {
+			cfg := &types.SetupConfig{
+				HostVETHName:    "host" + name,
+				ContainerIfName: name,
+				ContainerIPNet: &terwayTypes.IPNetSet{
+					IPv4: &net.IPNet{IP: net.IPv4(169, 10, 0, byte(10+i)), Mask: net.CIDRMask(32, 32)},
+					IPv6: &net.IPNet{IP: net.ParseIP([]string{"fd00:10::10", "fd00:10::11"}[i]), Mask: net.CIDRMask(128, 128)},
+				},
+				GatewayIP:      &terwayTypes.IPSet{IPv4: ipv4GW, IPv6: ipv6GW},
+				ENIGatewayIP:   &terwayTypes.IPSet{IPv4: net.ParseIP("169.20.0.1"), IPv6: net.ParseIP("fd00:20::1")},
+				HostIPSet:      &terwayTypes.IPNetSet{IPv4: eth0IPNet, IPv6: eth0IPNetIPv6},
+				MTU:            1500,
+				ENIIndex:       eni.Attrs().Index,
+				StripVlan:      true,
+				Vid:            100 + i,
+				CiliumDatapath: true,
+				MultiNetwork:   true,
+				DefaultRoute:   i == 0,
+			}
+			if err := NewPolicyRoute().Setup(t.Context(), cfg, podNS); err != nil {
+				return err
+			}
+			configs = append(configs, cfg)
+		}
+		return nil
+	}))
+	// Both ends need usable IPv6 addresses, including the host veth's link-local
+	// address used for neighbor discovery on the return path.
+	for _, netNS := range []ns.NetNS{hostNS, podNS} {
+		require.Eventually(t, func() bool {
+			ready := true
+			err := netNS.Do(func(ns.NetNS) error {
+				addrs, err := netlink.AddrList(nil, netlink.FAMILY_V6)
+				if err != nil {
+					return err
+				}
+				for _, addr := range addrs {
+					if addr.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) != 0 {
+						ready = false
+					}
+				}
+				return nil
+			})
+			return err == nil && ready
+		}, 5*time.Second, 10*time.Millisecond, "IPv6 addresses must finish duplicate address detection")
+	}
+
+	// Bind each source address so the kernel must use its interface's policy table.
+	for _, cfg := range configs {
+		for _, family := range []struct {
+			network string
+			source  net.IP
+			server  net.IP
+		}{
+			{"tcp4", cfg.ContainerIPNet.IPv4.IP, eth0IPNet.IP},
+			{"tcp6", cfg.ContainerIPNet.IPv6.IP, eth0IPNetIPv6.IP},
+		} {
+			t.Run(cfg.ContainerIfName+"/"+family.network, func(t *testing.T) {
+				var listener net.Listener
+				require.NoError(t, hostNS.Do(func(ns.NetNS) error {
+					listener, err = net.Listen(family.network, net.JoinHostPort(family.server.String(), "0"))
+					return err
+				}))
+				server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, r.RemoteAddr)
+				})}
+				defer server.Close()
+				go func() { _ = server.Serve(listener) }()
+
+				transport := &http.Transport{DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+					var conn net.Conn
+					err := podNS.Do(func(ns.NetNS) error {
+						dialer := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: family.source}}
+						var dialErr error
+						conn, dialErr = dialer.DialContext(ctx, family.network, address)
+						return dialErr
+					})
+					return conn, err
+				}}
+				defer transport.CloseIdleConnections()
+				client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+				response, err := client.Get("http://" + listener.Addr().String())
+				require.NoError(t, err)
+				defer response.Body.Close()
+				require.Equal(t, http.StatusOK, response.StatusCode)
+				body, err := io.ReadAll(response.Body)
+				require.NoError(t, err)
+				remote, _, err := net.SplitHostPort(string(body))
+				require.NoError(t, err)
+				assert.True(t, family.source.Equal(net.ParseIP(remote)), "request must use %s's source address", cfg.ContainerIfName)
+			})
+		}
+	}
 }
 
 func TestEnsureMQFQ(t *testing.T) {
