@@ -374,7 +374,7 @@ func configureIPv4Rules(ctx context.Context, eth0 netlink.Link, mark, mask, tabl
 
 	var defaultGw net.IP
 	for _, route := range routes {
-		if route.Dst != nil {
+		if !utils.IsDefaultRoute(route) {
 			continue
 		}
 		defaultGw = route.Gw
@@ -445,7 +445,7 @@ func configureIPv6Rules(ctx context.Context, eth0 netlink.Link, mark, mask, tabl
 
 	var defaultGw net.IP
 	for _, route := range routes {
-		if route.Dst != nil {
+		if !utils.IsDefaultRoute(route) {
 			continue
 		}
 		defaultGw = route.Gw

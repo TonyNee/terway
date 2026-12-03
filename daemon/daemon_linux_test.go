@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"runtime"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/AliyunContainerService/terway/plugin/driver/utils"
 	"github.com/AliyunContainerService/terway/types"
 )
 
@@ -839,4 +841,36 @@ func TestGcTCFilters_LegacyIPv6_KeepsLiveFilter(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+func TestGCRoutesPreservesDefault(t *testing.T) {
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		t.Run(fmt.Sprint(family), func(t *testing.T) {
+			netNS, err := testutils.NewNS()
+			require.NoError(t, err)
+			defer netNS.Close()
+			defer testutils.UnmountNS(netNS)
+			require.NoError(t, netNS.Do(func(ns.NetNS) error {
+				require.NoError(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "route-gc"}}))
+				dev, err := netlink.LinkByName("route-gc")
+				require.NoError(t, err)
+				require.NoError(t, netlink.LinkSetUp(dev))
+				prefix, leak := "0.0.0.0/0", "192.0.2.99/32"
+				if family == netlink.FAMILY_V6 {
+					prefix, leak = "::/0", "2001:db8::99/128"
+				}
+				for _, cidr := range []string{prefix, leak} {
+					_, dst, err := net.ParseCIDR(cidr)
+					require.NoError(t, err)
+					require.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: dev.Attrs().Index, Dst: dst, Scope: netlink.SCOPE_LINK, Table: 254}))
+				}
+				gcRoutes([]netlink.Link{dev}, sets.New[string]())
+				routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: 254}, netlink.RT_FILTER_TABLE)
+				require.NoError(t, err)
+				require.Len(t, routes, 1)
+				require.True(t, utils.IsDefaultRoute(routes[0]))
+				return nil
+			}))
+		})
+	}
 }

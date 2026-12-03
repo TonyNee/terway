@@ -855,7 +855,7 @@ var _ = Describe("Utils", func() {
 					// Verify found route matches
 					found := false
 					for _, route := range routes {
-						if route.Dst == nil &&
+						if IsDefaultRoute(route) &&
 							route.Gw.String() == testRoute.Gw.String() &&
 							route.LinkIndex == testRoute.LinkIndex {
 							found = true
@@ -922,7 +922,7 @@ var _ = Describe("Utils", func() {
 					// Verify found route matches
 					found := false
 					for _, route := range routes {
-						if route.Dst == nil &&
+						if IsDefaultRoute(route) &&
 							route.Gw.String() == testRoute.Gw.String() &&
 							route.LinkIndex == testRoute.LinkIndex {
 							found = true

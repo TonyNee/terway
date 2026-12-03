@@ -13,6 +13,7 @@ import (
 	"github.com/AliyunContainerService/terway/pkg/link"
 	"github.com/AliyunContainerService/terway/plugin/datapath"
 	cnitypes "github.com/AliyunContainerService/terway/plugin/driver/types"
+	"github.com/AliyunContainerService/terway/plugin/driver/utils"
 	"github.com/AliyunContainerService/terway/types"
 )
 
@@ -65,7 +66,7 @@ func gcRoutes(links []netlink.Link, existIP sets.Set[string]) {
 				continue
 			}
 			for _, route := range routes {
-				if route.Dst == nil {
+				if utils.IsDefaultRoute(route) {
 					continue
 				}
 				if existIP.Has(route.Dst.IP.String()) {

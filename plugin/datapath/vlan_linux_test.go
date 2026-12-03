@@ -290,7 +290,7 @@ func TestVlanDataPathMultiNetwork(t *testing.T) {
 
 		foundDefaultRoute := false
 		for _, route := range routes {
-			if route.Dst == nil && route.Gw != nil && route.Gw.String() == ipv4GW.String() {
+			if utils.IsDefaultRoute(route) && route.Gw != nil && route.Gw.String() == ipv4GW.String() {
 				foundDefaultRoute = true
 				break
 			}

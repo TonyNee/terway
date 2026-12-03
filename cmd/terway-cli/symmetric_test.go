@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	driverTypes "github.com/AliyunContainerService/terway/plugin/driver/types"
+	"github.com/AliyunContainerService/terway/plugin/driver/utils"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
 	"github.com/coreos/go-iptables/iptables"
@@ -335,7 +336,7 @@ func TestNetworkInterfaceDetection(t *testing.T) {
 	// Find default gateway
 	var defaultGw net.IP
 	for _, route := range routes {
-		if route.Dst == nil {
+		if utils.IsDefaultRoute(route) {
 			defaultGw = route.Gw
 			break
 		}
