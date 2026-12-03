@@ -234,6 +234,15 @@ func getNetworkClient(ctx context.Context) (rpc.TerwayBackendClient, *grpc.Clien
 }
 
 func parseSetupConf(ctx context.Context, args *skel.CmdArgs, alloc *rpc.NetConf, conf *types.CNIConf, ipType rpc.IPType) (*types.SetupConfig, error) {
+	if err := conf.ValidatePodLink(); err != nil {
+		return nil, err
+	}
+	if conf.LinkType() == types.PodLinkNetkit {
+		eni := alloc.GetENIInfo()
+		if ipType != rpc.IPType_TypeENIMultiIP || eni == nil || eni.GetMAC() == "" || eni.VfId != nil || eni.GetERDMA() {
+			return nil, fmt.Errorf("netkit requires shared ENI without RDMA or VF")
+		}
+	}
 	ciliumDatapath := usesTrunkDatapath(conf, alloc, ipType)
 	if ciliumDatapath {
 		if conf.ENIIPVirtualType != "datapathv2" || conf.DisableHostPeer || ipType != rpc.IPType_TypeENIMultiIP {
@@ -350,6 +359,9 @@ func parseSetupConf(ctx context.Context, args *skel.CmdArgs, alloc *rpc.NetConf,
 		ingress = uint64(conf.RuntimeConfig.Bandwidth.IngressRate / 8)
 	}
 
+	if conf.LinkType() == types.PodLinkNetkit && conf.BandwidthMode != types.BandwidthModeEDT && (ingress > 0 || egress > 0) {
+		return nil, fmt.Errorf("netkit bandwidth requires EDT")
+	}
 	hostStackCIDRs := make([]*net.IPNet, 0)
 	for _, v := range conf.HostStackCIDRs {
 		_, cidr, err := net.ParseCIDR(v)
@@ -385,6 +397,7 @@ func parseSetupConf(ctx context.Context, args *skel.CmdArgs, alloc *rpc.NetConf,
 
 	dp := getDatePath(ipType, conf.VlanStripType, trunkENI)
 	return &types.SetupConfig{
+		PodLinkType:           conf.PodLinkType,
 		DP:                    dp,
 		ContainerIfName:       name,
 		ContainerIPNet:        containerIPNet,
@@ -509,6 +522,7 @@ func parseCheckConf(args *skel.CmdArgs, alloc *rpc.NetConf, conf *types.CNIConf,
 
 	dp := getDatePath(ipType, conf.VlanStripType, trunkENI)
 	return &types.CheckConfig{
+		PodLinkType:     conf.PodLinkType,
 		DP:              dp,
 		ContainerIfName: name,
 		ContainerIPNet:  containerIPNet,

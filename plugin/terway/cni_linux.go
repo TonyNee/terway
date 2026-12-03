@@ -128,6 +128,9 @@ func doCmdAdd(ctx context.Context, client rpc.TerwayBackendClient, cmdArgs *cniC
 		}
 	}()
 
+	if err = conf.ValidatePodLink(); err != nil {
+		return
+	}
 	allocResult, err := client.AllocIP(ctx, &rpc.AllocIPRequest{
 		Netns:                  args.Netns,
 		K8SPodName:             string(k8sConfig.K8S_POD_NAME),
@@ -184,6 +187,18 @@ func doCmdAdd(ctx context.Context, client rpc.TerwayBackendClient, cmdArgs *cniC
 	}
 	defer l.Close()
 
+	var netkitConfigs []*types.SetupConfig
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, cfg := range netkitConfigs {
+			cleanupErr := datapath.NewPolicyRoute().Teardown(context.Background(), &types.TeardownCfg{HostVETHName: cfg.HostVETHName, ContainerIPNet: cfg.ContainerIPNet, ENIIndex: cfg.ENIIndex}, cniNetns)
+			if cleanupErr != nil {
+				log.Error(cleanupErr, "clean up netkit after failed ADD")
+			}
+		}
+	}()
 	for _, netConf := range allocResult.NetConfs {
 		var setupCfg *types.SetupConfig
 		setupCfg, err = parseSetupConf(ctx, args, netConf, conf, allocResult.IPType)
@@ -236,6 +251,9 @@ func doCmdAdd(ctx context.Context, client rpc.TerwayBackendClient, cmdArgs *cniC
 			err = datapath.NewPolicyRoute().Setup(ctx, setupCfg, cniNetns)
 			if err != nil {
 				return
+			}
+			if setupCfg.PodLinkType == types.PodLinkNetkit {
+				netkitConfigs = append(netkitConfigs, setupCfg)
 			}
 		case types.ExclusiveENI:
 			ctx = logr.NewContext(ctx, log.WithValues("dp", "exclusiveENI"))

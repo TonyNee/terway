@@ -76,7 +76,7 @@ func TestExclusiveNodeIgnoresCiliumDatapath(t *testing.T) {
 	store.Set(nodecap.NodeCapabilityExclusiveENI, string(types.ExclusiveENIOnly))
 	require.NoError(t, store.Save())
 	path := t.TempDir() + "/cni"
-	out := `{"plugins":[{"type":"terway","eniip_virtual_type":"datapathv2","vlan_strip_type":"cilium"},{"type":"cilium-cni","terway-datapath":true}]}`
+	out := `{"plugins":[{"type":"terway","eniip_virtual_type":"datapathv2","vlan_strip_type":"cilium","pod_link_type":"netkit"},{"type":"cilium-cni","terway-datapath":true}]}`
 	require.NoError(t, writeCNIConfig(path, out))
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -84,10 +84,47 @@ func TestExclusiveNodeIgnoresCiliumDatapath(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "filter", c.Path("plugins").Index(0).Path("vlan_strip_type").Data())
 	require.False(t, c.Path("plugins").Index(1).Exists("terway-datapath"))
+	require.False(t, c.Path("plugins").Index(0).Exists("pod_link_type"))
 	patches.ApplyFunc(mountHostBpf, func() error { return nil })
 	require.NoError(t, storeRuntimeConfig(capabilities, c))
 	require.NoError(t, setExclusiveMode(store, map[string]string{"k8s.aliyun.com/exclusive-mode-eni-type": "eniOnly"}, path))
 	require.NoError(t, store.Load())
 	require.Equal(t, False, store.Get(nodecap.NodeCapabilityCiliumDatapath))
 	require.Equal(t, False, store.Get(nodecap.NodeCapabilityHasCiliumChainer))
+	require.Equal(t, "veth", store.Get(nodecap.NodeCapabilityPodLinkType))
+}
+
+func TestPodLinkMigration(t *testing.T) {
+	for _, kind := range []string{"veth", "netkit"} {
+		var link netlink.Link = &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "cali01234567890"}}
+		if kind == "netkit" {
+			link = &netlink.Netkit{LinkAttrs: *link.Attrs()}
+		}
+		for _, requested := range []string{"veth", "netkit"} {
+			for _, previous := range []string{"veth", "netkit"} {
+				err := preparePodLinkType(requested, previous, []netlink.Link{link})
+				if requested == previous && kind == requested {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "drain")
+				}
+				require.NoError(t, preparePodLinkType(requested, previous, nil))
+			}
+		}
+	}
+	require.NoError(t, preparePodLinkType("netkit", "veth", []netlink.Link{&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "unmanaged"}}}))
+	// VLAN ownership cannot be switched around live netkit pods either.
+	require.ErrorContains(t, prepareVLANOwnership(false, true, []netlink.Link{&netlink.Netkit{LinkAttrs: netlink.LinkAttrs{Name: "cali01234567890"}}}), "drain")
+}
+
+func TestNetkitNodeProbe(t *testing.T) {
+	calls := 0
+	probe := func() error { calls++; return errors.New("scrub unsupported") }
+	require.NoError(t, validateNetkitCapability("", probe))
+	require.Zero(t, calls)
+	require.NoError(t, validateNetkitCapability("veth", probe))
+	require.Zero(t, calls)
+	require.ErrorContains(t, validateNetkitCapability("netkit", probe), "scrub unsupported")
+	require.Equal(t, 1, calls)
+	require.NoError(t, validateNetkitCapability("netkit", func() error { return nil }))
 }

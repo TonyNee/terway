@@ -308,6 +308,12 @@ func mergeConfigList(configs [][]byte, f *feature) (string, error) {
 		if err := json.Unmarshal(config, &conf); err != nil {
 			return "", err
 		}
+		if err := conf.ValidatePodLink(); err != nil {
+			return "", err
+		}
+		if conf.LinkType() == driverTypes.PodLinkNetkit && !edtSupport {
+			return "", fmt.Errorf("netkit requires EDT bandwidth support")
+		}
 		if conf.CiliumDatapath() {
 			if !ebpfSupport || conf.ENIIPVirtualType != dataPathV2 || conf.DisableHostPeer {
 				return "", fmt.Errorf("vlan_strip_type=cilium requires eBPF, explicit datapathv2 and a host veth peer")
@@ -568,6 +574,11 @@ func storeRuntimeConfig(filePath string, container *gabs.Container) error {
 			hasCilium = true
 		case pluginTypeTerway:
 			ciliumDatapath = plugin.Path("vlan_strip_type").Data() == driverTypes.VlanStripTypeCilium
+			linkType, _ := plugin.Path("pod_link_type").Data().(string)
+			if linkType == "" {
+				linkType = driverTypes.PodLinkVeth
+			}
+			store.Set(nodecap.NodeCapabilityPodLinkType, linkType)
 			if plugin.Exists("network_policy_provider") {
 				networkPolicyProvider := plugin.Path("network_policy_provider").Data().(string)
 				store.Set(nodecap.NodeCapabilityNetworkPolicyProvider, networkPolicyProvider)

@@ -53,7 +53,8 @@ cat $node_capabilities
 sysctl -w net.ipv4.conf.eth0.rp_filter=0
 modprobe sch_htb || true
 
-if grep -qE '\bkube_proxy_replacement\s*=\s*true\b' "$node_capabilities"; then
+if grep -qE '\bkube_proxy_replacement\s*=\s*true\b' "$node_capabilities" ||
+   grep -qE '\bpod_link_type\s*=\s*netkit\b' "$node_capabilities"; then
   mkdir -p 0755 /host/var/run/cilium/cgroupv2
   cp -f /bin/cilium-mount /host/opt/cni/bin/cilium-mount
   nsenter --cgroup=/host/proc/1/ns/cgroup --mount=/host/proc/1/ns/mnt /opt/cni/bin/cilium-mount /var/run/cilium/cgroupv2;

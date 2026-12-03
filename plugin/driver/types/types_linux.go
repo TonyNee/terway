@@ -7,7 +7,8 @@ import (
 )
 
 type CheckConfig struct {
-	DP DataPath
+	DP          DataPath
+	PodLinkType string
 
 	RecordPodEvent
 

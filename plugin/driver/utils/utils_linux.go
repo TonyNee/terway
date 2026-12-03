@@ -796,7 +796,7 @@ func GenericTearDown(ctx context.Context, netNS ns.NetNS) error {
 			}
 			_ = LinkSetDown(ctx, l)
 			switch l.(type) {
-			case *netlink.IPVlan, *netlink.Vlan, *netlink.Veth, *netlink.Ifb, *netlink.Dummy:
+			case *netlink.IPVlan, *netlink.Vlan, *netlink.Veth, *netlink.Netkit, *netlink.Ifb, *netlink.Dummy:
 				errList = append(errList, LinkDel(ctx, l))
 			case *netlink.Device:
 				name, err := ip.RandomVethName()

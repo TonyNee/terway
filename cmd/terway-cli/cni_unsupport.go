@@ -3,7 +3,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
+
+	"github.com/spf13/cobra"
+
+	"github.com/AliyunContainerService/terway/pkg/utils/nodecap"
 
 	"github.com/AliyunContainerService/terway/plugin/driver/types"
 )
@@ -37,3 +42,14 @@ func mountHostBpf() error { return nil }
 func detectMTU() int { return defaultMTU }
 
 func writeCNIConfig(path, out string) error { return os.WriteFile(path, []byte(out), 0644) }
+
+func validateNetkitNode(_ *cobra.Command, _ []string) error {
+	store := nodecap.NewFileNodeCapabilities(nodeCapabilitiesFile)
+	if err := store.Load(); err != nil {
+		return err
+	}
+	if store.Get(nodecap.NodeCapabilityPodLinkType) == types.PodLinkNetkit {
+		return fmt.Errorf("netkit is only supported on Linux")
+	}
+	return nil
+}

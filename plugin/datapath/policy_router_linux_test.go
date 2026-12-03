@@ -4,6 +4,7 @@ package datapath
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AliyunContainerService/terway/plugin/driver/netkit"
+	"github.com/AliyunContainerService/terway/plugin/driver/nic"
 	"github.com/AliyunContainerService/terway/plugin/driver/types"
 	"github.com/AliyunContainerService/terway/plugin/driver/utils"
 	terwayTypes "github.com/AliyunContainerService/terway/types"
@@ -773,4 +776,124 @@ func TestGenerateContCfgForPolicy_ExtraRoutes(t *testing.T) {
 	}
 	assert.True(t, foundGW)
 	assert.True(t, foundLink)
+}
+
+func TestNetkitContainerRouting(t *testing.T) {
+	cfg := &types.SetupConfig{
+		PodLinkType: types.PodLinkNetkit, ContainerIfName: "eth1", MTU: 1400,
+		ContainerIPNet: &terwayTypes.IPNetSet{IPv4: utils.NewIPNetWithMaxMask(mustParseCIDR(t, "192.0.2.10/24")), IPv6: utils.NewIPNetWithMaxMask(mustParseCIDR(t, "2001:db8::10/64"))},
+		GatewayIP:      &terwayTypes.IPSet{IPv4: net.ParseIP("192.0.2.1"), IPv6: net.ParseIP("2001:db8::1")},
+		DefaultRoute:   true, MultiNetwork: true, CiliumDatapath: true,
+		ExtraRoutes: []cniTypes.Route{{Dst: *mustParseCIDR(t, "198.51.100.0/24"), GW: net.ParseIP("192.0.2.1")}, {Dst: *mustParseCIDR(t, "2001:db8:1::/64"), GW: net.ParseIP("2001:db8::1")}},
+	}
+	link := &netlink.Netkit{LinkAttrs: netlink.LinkAttrs{Index: 20}}
+	generated := generateContCfgForPolicy(cfg, link, nil)
+	require.Empty(t, generated.Neighs)
+	require.Len(t, generated.Rules, 3)
+	var perInterface int
+	for _, route := range generated.Routes {
+		require.Nil(t, route.Gw)
+		require.Zero(t, route.Flags&int(netlink.FLAG_ONLINK))
+		require.Equal(t, 20, route.LinkIndex)
+		if route.Table == utils.GetRouteTableID(20) {
+			perInterface++
+		}
+	}
+	require.Equal(t, 2, perInterface)
+	cfg.PodLinkType = types.PodLinkVeth
+	veth := generateContCfgForPolicy(cfg, link, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	require.Len(t, veth.Neighs, 2)
+	require.Equal(t, LinkIPNet.IP, veth.Routes[0].Gw)
+}
+
+func mustParseCIDR(t *testing.T, cidr string) *net.IPNet {
+	t.Helper()
+	ip, network, err := net.ParseCIDR(cidr)
+	require.NoError(t, err)
+	network.IP = ip
+	return network
+}
+
+func TestNetkitPolicyRouteLifecycle(t *testing.T) {
+	for _, stack := range []string{"ipv4", "ipv6", "dual"} {
+		for _, trunk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/trunk=%t", stack, trunk), func(t *testing.T) {
+				host, err := testutils.NewNS()
+				require.NoError(t, err)
+				defer host.Close()
+				defer testutils.UnmountNS(host)
+				pod, err := testutils.NewNS()
+				require.NoError(t, err)
+				defer pod.Close()
+				defer testutils.UnmountNS(pod)
+				require.NoError(t, host.Do(func(ns.NetNS) error {
+					if err := netkit.Probe(); err != nil {
+						t.Skipf("kernel lacks netkit endpoint-route capabilities: %v", err)
+					}
+					setupTestHostIPs(t)
+					require.NoError(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eni"}}))
+					eni, err := netlink.LinkByName("eni")
+					require.NoError(t, err)
+					cfg := &types.SetupConfig{PodLinkType: types.PodLinkNetkit, HostVETHName: "cali01234567890", ContainerIfName: "eth0", MTU: 1400, ENIIndex: eni.Attrs().Index,
+						ContainerIPNet: &terwayTypes.IPNetSet{}, GatewayIP: &terwayTypes.IPSet{IPv4: ipv4GW, IPv6: ipv6GW},
+						ENIGatewayIP: &terwayTypes.IPSet{IPv4: net.ParseIP("169.20.20.1"), IPv6: net.ParseIP("fd00:20::1")},
+						HostIPSet:    &terwayTypes.IPNetSet{IPv4: eth0IPNet, IPv6: eth0IPNetIPv6}, StripVlan: trunk, CiliumDatapath: trunk, Vid: 100, DefaultRoute: true, MultiNetwork: true}
+					if stack != "ipv6" {
+						cfg.ContainerIPNet.IPv4 = containerIPNet
+					}
+					if stack != "ipv4" {
+						cfg.ContainerIPNet.IPv6 = containerIPNetIPv6
+					}
+					patches := gomonkey.ApplyFunc(netkit.AgentMargins, func(context.Context) (netkit.Margins, error) { return netkit.Margins{}, nil })
+					defer patches.Reset()
+					driver := NewPolicyRoute()
+					require.NoError(t, driver.Setup(context.Background(), cfg, pod))
+					primary, err := netlink.LinkByName(cfg.HostVETHName)
+					require.NoError(t, err)
+					require.Equal(t, "netkit", primary.Type())
+					if trunk {
+						require.Equal(t, types.TerwayTrunkDatapathAlias, primary.Attrs().Alias)
+					} else {
+						require.Empty(t, primary.Attrs().Alias)
+					}
+					legacy, err := utils.LegacyVLANFilters(eni)
+					require.NoError(t, err)
+					require.Empty(t, legacy)
+					require.NoError(t, pod.Do(func(ns.NetNS) error {
+						peer, err := netlink.LinkByName(cfg.ContainerIfName)
+						require.NoError(t, err)
+						routes, err := netlink.RouteList(peer, netlink.FAMILY_ALL)
+						require.NoError(t, err)
+						require.NotEmpty(t, routes)
+						for _, r := range routes {
+							require.Empty(t, r.Gw)
+						}
+						neigh, err := netlink.NeighList(peer.Attrs().Index, netlink.FAMILY_ALL)
+						require.NoError(t, err)
+						for _, n := range neigh {
+							require.False(t, n.IP.Equal(LinkIPNet.IP) || n.IP.Equal(LinkIPNetv6.IP), "L3 netkit must not use gateway neighbours")
+						}
+						return nil
+					}))
+					require.NoError(t, driver.Check(context.Background(), &types.CheckConfig{PodLinkType: types.PodLinkNetkit, HostVETHName: cfg.HostVETHName, ContainerIfName: cfg.ContainerIfName, MTU: cfg.MTU, NetNS: pod, RecordPodEvent: func(string) {}}))
+					// Generic DEL removes the netkit pair as well as detached IP rules.
+					require.NoError(t, utils.GenericTearDown(context.Background(), pod))
+					require.NoError(t, driver.Teardown(context.Background(), &types.TeardownCfg{HostVETHName: cfg.HostVETHName, ContainerIPNet: cfg.ContainerIPNet, ENIIndex: cfg.ENIIndex}, pod))
+					_, err = netlink.LinkByName(cfg.HostVETHName)
+					require.Error(t, err)
+					// A later configuration failure must remove both ends too.
+					patches.ApplyFunc(nic.Setup, func(context.Context, netlink.Link, *nic.Conf) error { return fmt.Errorf("injected NIC failure") })
+					require.ErrorContains(t, driver.Setup(context.Background(), cfg, pod), "injected NIC failure")
+					_, err = netlink.LinkByName(cfg.HostVETHName)
+					require.Error(t, err)
+					require.NoError(t, pod.Do(func(ns.NetNS) error {
+						_, err := netlink.LinkByName(cfg.ContainerIfName)
+						require.Error(t, err)
+						return nil
+					}))
+					return nil
+				}))
+			})
+		}
+	}
 }

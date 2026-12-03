@@ -1,6 +1,7 @@
 package types
 
 import (
+	"fmt"
 	"net"
 	"strings"
 
@@ -10,7 +11,7 @@ import (
 	cniTypes "github.com/containernetworking/cni/pkg/types"
 )
 
-// TerwayTrunkDatapathAlias marks a host veth whose trunk VLAN actions are
+// TerwayTrunkDatapathAlias marks a host peer whose trunk VLAN actions are
 // delegated to Cilium. The chainer reads the alias from its existing link lookup.
 const TerwayTrunkDatapathAlias = "terway-trunk-datapath"
 
@@ -23,6 +24,9 @@ type CNIConf struct {
 
 	// eniIPVirtualType is the ipvlan for container
 	ENIIPVirtualType string `json:"eniip_virtual_type"`
+
+	// PodLinkType selects the workload device independently of the routing datapath.
+	PodLinkType string `json:"pod_link_type,omitempty"`
 
 	// HostStackCIDRs is a list of CIDRs, all traffic targeting these CIDRs will be redirected to host network stack
 	HostStackCIDRs []string `json:"host_stack_cidrs"`
@@ -87,6 +91,34 @@ func (n *CNIConf) CiliumDatapath() bool {
 	return n.VlanStripType == VlanStripTypeCilium
 }
 
+const (
+	PodLinkVeth   = "veth"
+	PodLinkNetkit = "netkit"
+)
+
+// LinkType preserves the veth default for existing configurations.
+func (n *CNIConf) LinkType() string {
+	if n.PodLinkType == "" {
+		return PodLinkVeth
+	}
+	return n.PodLinkType
+}
+
+// ValidatePodLink rejects unsupported combinations before allocating a device.
+func (n *CNIConf) ValidatePodLink() error {
+	switch n.LinkType() {
+	case PodLinkVeth:
+		return nil
+	case PodLinkNetkit:
+		if n.ENIIPVirtualType != "datapathv2" || !n.CiliumDatapath() || n.DisableHostPeer {
+			return fmt.Errorf("pod_link_type=netkit requires datapathv2, vlan_strip_type=cilium and a host peer")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported pod_link_type %q", n.PodLinkType)
+	}
+}
+
 type DataPath int
 
 // datapath terway supported
@@ -110,7 +142,8 @@ type K8SArgs struct {
 type RecordPodEvent func(msg string)
 
 type SetupConfig struct {
-	DP DataPath
+	DP          DataPath
+	PodLinkType string
 
 	HostVETHName string
 

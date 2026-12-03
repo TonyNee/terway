@@ -19,6 +19,7 @@ const (
 	NodeCapabilityNetworkPolicyProvider = "network_policy_provider"
 	NodeCapabilityHasCiliumChainer      = "has_cilium_chainer"
 	NodeCapabilityCiliumDatapath        = "cilium_datapath"
+	NodeCapabilityPodLinkType           = "pod_link_type"
 	NodeCapabilityKubeProxyReplacement  = "kube_proxy_replacement"
 )
 

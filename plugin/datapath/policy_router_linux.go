@@ -2,11 +2,13 @@ package datapath
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
 	"github.com/AliyunContainerService/terway/pkg/smc"
 
+	"github.com/AliyunContainerService/terway/plugin/driver/netkit"
 	"github.com/AliyunContainerService/terway/plugin/driver/nic"
 	"github.com/AliyunContainerService/terway/plugin/driver/types"
 	"github.com/AliyunContainerService/terway/plugin/driver/utils"
@@ -168,6 +170,15 @@ func generateContCfgForPolicy(cfg *types.SetupConfig, link netlink.Link, mac net
 		}
 	}
 
+	if cfg.PodLinkType == types.PodLinkNetkit {
+		// L3 netkit has no Ethernet header, ARP or neighbour resolution.
+		neighs = nil
+		for _, route := range routes {
+			route.Gw = nil
+			route.Flags &^= int(netlink.FLAG_ONLINK)
+			route.Scope = netlink.SCOPE_LINK
+		}
+	}
 	contCfg := &nic.Conf{
 		IfName: cfg.ContainerIfName,
 		MTU:    cfg.MTU,
@@ -322,7 +333,7 @@ func GenerateENICfgForPolicy(cfg *types.SetupConfig, link netlink.Link, table in
 	return contCfg
 }
 
-func (d *PolicyRoute) Setup(ctx context.Context, cfg *types.SetupConfig, netNS ns.NetNS) error {
+func (d *PolicyRoute) Setup(ctx context.Context, cfg *types.SetupConfig, netNS ns.NetNS) (setupErr error) {
 	eni, err := netlink.LinkByIndex(cfg.ENIIndex)
 	if err != nil {
 		return err
@@ -351,11 +362,30 @@ func (d *PolicyRoute) Setup(ctx context.Context, cfg *types.SetupConfig, netNS n
 	if cfg.ERDMA {
 		vethCfg.HwAddr = eni.Attrs().HardwareAddr
 	}
-	err = veth.Setup(ctx, vethCfg, netNS)
+	if cfg.PodLinkType == types.PodLinkNetkit {
+		if cfg.ERDMA || cfg.DisableCreatePeer || (cfg.StripVlan && !cfg.CiliumDatapath) {
+			return fmt.Errorf("netkit requires a shared ENI host peer and Cilium VLAN handling")
+		}
+		var margins netkit.Margins
+		margins, err = netkit.AgentMargins(ctx)
+		if err != nil {
+			return err
+		}
+		err = netkit.Setup(ctx, cfg.HostVETHName, cfg.ContainerIfName, cfg.MTU, margins, netNS)
+	} else {
+		err = veth.Setup(ctx, vethCfg, netNS)
+	}
 	if err != nil {
 		return err
 	}
 
+	if cfg.PodLinkType == types.PodLinkNetkit {
+		defer func() {
+			if setupErr != nil {
+				setupErr = errors.Join(setupErr, d.Teardown(context.WithoutCancel(ctx), &types.TeardownCfg{HostVETHName: cfg.HostVETHName, ContainerIPNet: cfg.ContainerIPNet, ENIIndex: cfg.ENIIndex}, netNS))
+			}
+		}()
+	}
 	hostVETH, err := netlink.LinkByName(cfg.HostVETHName)
 	if err != nil {
 		return err
@@ -434,10 +464,29 @@ func (d *PolicyRoute) Setup(ctx context.Context, cfg *types.SetupConfig, netNS n
 }
 
 func (d *PolicyRoute) Check(ctx context.Context, cfg *types.CheckConfig) error {
+	var host netlink.Link
+	if cfg.PodLinkType == types.PodLinkNetkit {
+		var err error
+		host, err = netlink.LinkByName(cfg.HostVETHName)
+		if err != nil {
+			return err
+		}
+		if err := netkit.Validate(host, true, netkit.Margins{}); err != nil {
+			return err
+		}
+	}
 	err := cfg.NetNS.Do(func(netNS ns.NetNS) error {
 		link, err := netlink.LinkByName(cfg.ContainerIfName)
 		if err != nil {
 			return err
+		}
+		if cfg.PodLinkType == types.PodLinkNetkit {
+			if err := netkit.Validate(link, false, netkit.Margins{}); err != nil {
+				return err
+			}
+			if link.Attrs().ParentIndex != host.Attrs().Index || host.Attrs().ParentIndex != link.Attrs().Index {
+				return fmt.Errorf("netkit pair indices do not match")
+			}
 		}
 		changed, err := utils.EnsureLinkUp(ctx, link)
 		if err != nil {

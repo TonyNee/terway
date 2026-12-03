@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/Jeffail/gabs/v2"
+	"github.com/spf13/cobra"
 	"github.com/vishvananda/netlink"
 
 	"github.com/AliyunContainerService/terway/pkg/utils/nodecap"
+	"github.com/AliyunContainerService/terway/plugin/driver/netkit"
 	driverTypes "github.com/AliyunContainerService/terway/plugin/driver/types"
 	"github.com/AliyunContainerService/terway/plugin/driver/utils"
 	"github.com/AliyunContainerService/terway/types"
@@ -23,9 +26,18 @@ func writeCNIConfig(path, out string) error {
 		return err
 	}
 	enabled := false
+	linkType := driverTypes.PodLinkVeth
 	for _, plugin := range c.Path("plugins").Children() {
 		if plugin.Path("type").Data() == pluginTypeTerway {
-			enabled = plugin.Path("vlan_strip_type").Data() == driverTypes.VlanStripTypeCilium
+			var conf driverTypes.CNIConf
+			if err := json.Unmarshal(plugin.Bytes(), &conf); err != nil {
+				return err
+			}
+			if err := conf.ValidatePodLink(); err != nil {
+				return err
+			}
+			linkType = conf.LinkType()
+			enabled = conf.CiliumDatapath()
 		}
 	}
 	store := nodecap.NewFileNodeCapabilities(nodeCapabilitiesFile)
@@ -33,14 +45,19 @@ func writeCNIConfig(path, out string) error {
 		return err
 	}
 	previous := store.Get(nodecap.NodeCapabilityCiliumDatapath) == True
-	if !enabled && !previous {
+	previousLinkType := store.Get(nodecap.NodeCapabilityPodLinkType)
+	if previousLinkType == "" {
+		previousLinkType = driverTypes.PodLinkVeth
+	}
+	if !enabled && !previous && linkType == driverTypes.PodLinkVeth && previousLinkType == driverTypes.PodLinkVeth {
 		return os.WriteFile(path, []byte(out), 0644)
 	}
 	if store.Get(nodecap.NodeCapabilityExclusiveENI) == string(types.ExclusiveENIOnly) {
 		// nodeconfig retains its existing ENI-only rewrite. Ignore the shared
 		// node's VLAN opt-in on exclusive nodes before inspecting TC state.
 		for _, plugin := range c.Path("plugins").Children() {
-			if plugin.Path("type").Data() == pluginTypeTerway && enabled {
+			if plugin.Path("type").Data() == pluginTypeTerway {
+				_ = plugin.Delete("pod_link_type")
 				_, _ = plugin.Set(driverTypes.VlanStripTypeFilter, "vlan_strip_type")
 			}
 			if plugin.Path("type").Data() == pluginTypeCilium {
@@ -61,6 +78,9 @@ func writeCNIConfig(path, out string) error {
 	if err != nil {
 		return err
 	}
+	if err := preparePodLinkType(linkType, previousLinkType, links); err != nil {
+		return err
+	}
 	if err := prepareVLANOwnership(enabled, previous, links); err != nil {
 		return err
 	}
@@ -71,7 +91,7 @@ func prepareVLANOwnership(enabled, previous bool, links []netlink.Link) error {
 	var filters []netlink.Filter
 	var workloads []string
 	for _, link := range links {
-		if link.Type() == "veth" && strings.HasPrefix(link.Attrs().Name, "cali") {
+		if isWorkloadPeer(link) {
 			workloads = append(workloads, link.Attrs().Name)
 		}
 		if enabled && link.Type() == "device" {
@@ -86,4 +106,40 @@ func prepareVLANOwnership(enabled, previous bool, links []netlink.Link) error {
 		return fmt.Errorf("drain all Terway workload pods before switching VLAN handling or cleaning legacy VLAN TC filters (remaining veths: %s)", strings.Join(workloads, ", "))
 	}
 	return utils.RemoveLegacyVLANFilters(context.Background(), filters)
+}
+
+func isWorkloadPeer(link netlink.Link) bool {
+	return (link.Type() == "veth" || link.Type() == "netkit") && strings.HasPrefix(link.Attrs().Name, "cali")
+}
+
+func preparePodLinkType(requested, previous string, links []netlink.Link) error {
+	for _, link := range links {
+		if !isWorkloadPeer(link) {
+			continue
+		}
+		if requested != previous || link.Type() != requested {
+			return fmt.Errorf("drain all Terway workload pods before changing pod_link_type (remaining %s: %s)", link.Type(), link.Attrs().Name)
+		}
+	}
+	return nil
+}
+
+// Exclusive-node rewriting must run before probing netkit. Fresh exclusive
+// nodes may receive a shared-node ConfigMap without ever using netkit.
+func validateNetkitNode(_ *cobra.Command, _ []string) error {
+	store := nodecap.NewFileNodeCapabilities(nodeCapabilitiesFile)
+	if err := store.Load(); err != nil {
+		return err
+	}
+	return validateNetkitCapability(store.Get(nodecap.NodeCapabilityPodLinkType), netkit.Probe)
+}
+
+func validateNetkitCapability(linkType string, probe func() error) error {
+	if linkType != driverTypes.PodLinkNetkit {
+		return nil
+	}
+	if err := probe(); err != nil {
+		return fmt.Errorf("netkit capability probe: %w", err)
+	}
+	return nil
 }

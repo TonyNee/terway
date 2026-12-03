@@ -18,6 +18,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime/pkg/manager/signals"
 
 	"github.com/AliyunContainerService/terway/pkg/utils/nodecap"
+	driverTypes "github.com/AliyunContainerService/terway/plugin/driver/types"
 	"github.com/AliyunContainerService/terway/types"
 )
 
@@ -34,6 +35,7 @@ type PolicyConfig struct {
 	HasCiliumChainer     bool
 	EnableKPR            bool
 	CiliumDatapath       bool
+	PodLinkType          string
 }
 
 type CNIConfig struct {
@@ -91,6 +93,17 @@ func getPolicyConfig(capFilePath string) (*PolicyConfig, error) {
 		return nil, fmt.Errorf("cilium datapath requires datapathv2 shared ENI and cilium-cni")
 	}
 
+	cfg.PodLinkType = store.Get(nodecap.NodeCapabilityPodLinkType)
+	if cfg.PodLinkType == driverTypes.PodLinkNetkit {
+		if !cfg.CiliumDatapath || cfg.Datapath != dataPathV2 || cfg.ExclusiveENI || !cfg.HasCiliumChainer {
+			return nil, fmt.Errorf("netkit requires shared ENI datapathv2, Cilium datapath and cilium-cni")
+		}
+		// BPF host routing requires KPR. This applies only to the explicit netkit
+		// opt-in; leave the persisted KPR feature-gate value unchanged.
+		cfg.EnableKPR = true
+	} else if cfg.PodLinkType != "" && cfg.PodLinkType != driverTypes.PodLinkVeth {
+		return nil, fmt.Errorf("unsupported pod link type %q", cfg.PodLinkType)
+	}
 	cfg.HealthCheckPort = os.Getenv("FELIX_HEALTHPORT")
 	if cfg.HealthCheckPort == "" {
 		cfg.HealthCheckPort = "9099"
@@ -209,6 +222,9 @@ func runCilium(cfg *PolicyConfig) error {
 		return fmt.Errorf("no cilium chainer is installed")
 	}
 
+	if cfg.PodLinkType == driverTypes.PodLinkNetkit && (cfg.Datapath != dataPathV2 || !cfg.CiliumDatapath || !cfg.EnableKPR || cfg.ExclusiveENI) {
+		return fmt.Errorf("netkit requires datapathv2, Cilium datapath and kube-proxy replacement")
+	}
 	extraArgs, err := parsePolicyConfig()
 	if err != nil {
 		return err
@@ -239,6 +255,14 @@ func runCilium(cfg *PolicyConfig) error {
 		"--enable-bgp-control-plane=false",
 	}
 
+	if cfg.PodLinkType == driverTypes.PodLinkNetkit {
+		for i, arg := range args {
+			if arg == "--enable-tcx=false" {
+				args[i] = "--enable-tcx=true"
+			}
+		}
+		args = append(args, "--enable-host-legacy-routing=false", "--enable-bpf-tproxy=false")
+	}
 	if cfg.EnableNetworkPolicy {
 		args = append(args, "--enable-policy=default")
 	} else {
@@ -250,7 +274,11 @@ func runCilium(cfg *PolicyConfig) error {
 	case dataPathIPvlan:
 		return fmt.Errorf("ipvlan is not supported")
 	case dataPathV2:
-		args = append(args, "--datapath-mode=veth")
+		mode := driverTypes.PodLinkVeth
+		if cfg.PodLinkType == driverTypes.PodLinkNetkit {
+			mode = driverTypes.PodLinkNetkit
+		}
+		args = append(args, "--datapath-mode="+mode)
 
 		if cfg.EnableKPR {
 			args = append(args, "--kube-proxy-replacement=true")
@@ -278,6 +306,12 @@ func runCilium(cfg *PolicyConfig) error {
 		key := strings.SplitN(arg, "=", 2)[0]
 		if key == "--enable-terway-datapath" {
 			return fmt.Errorf("configure Cilium datapath using vlan_strip_type instead of cilium_args")
+		}
+		if cfg.PodLinkType == driverTypes.PodLinkNetkit {
+			switch key {
+			case "--enable-tcx", "--enable-host-legacy-routing", "--kube-proxy-replacement", "--enable-endpoint-routes", "--enable-ipv4-masquerade", "--enable-ipv6-masquerade", "--enable-bpf-tproxy", "--bpf-lb-sock", "--bpf-lb-sock-hostns-only", "--enable-bandwidth-manager", "--disable-per-package-lb":
+				return fmt.Errorf("%s is managed by Terway in netkit mode", key)
+			}
 		}
 		if cfg.CiliumDatapath && (key == "--datapath-mode" || key == "--routing-mode" || key == "--cni-chaining-mode") {
 			return fmt.Errorf("%s is managed by Terway in Cilium datapath mode", key)

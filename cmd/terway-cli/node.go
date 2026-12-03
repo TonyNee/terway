@@ -65,6 +65,10 @@ var tasks = []Task{
 		Func: enableKPR,
 	},
 	{
+		Name: "netkit support",
+		Func: validateNetkitNode,
+	},
+	{
 		Name: "symmetric routing",
 		Func: symmetricRouting,
 	},
@@ -226,6 +230,7 @@ func setExclusiveMode(store nodecap.NodeCapabilitiesStore, labels map[string]str
 		// CNI generation recorded capabilities before the exclusive-mode rewrite.
 		store.Set(nodecap.NodeCapabilityHasCiliumChainer, False)
 		store.Set(nodecap.NodeCapabilityCiliumDatapath, False)
+		store.Set(nodecap.NodeCapabilityPodLinkType, driverTypes.PodLinkVeth)
 		return store.Save()
 	}
 	return nil
