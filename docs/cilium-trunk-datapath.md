@@ -6,11 +6,12 @@ veth devices, addresses, gateways and routes. Cilium owns endpoint VLAN bindings
 and their BPF maps. No additional container or datapath plugin service is needed.
 
 The extension is enabled per node, and replaces VLAN actions only for **trunk
-member allocations using datapathv2 + veth**. Enable it on nodes already using
+member allocations using datapathv2 (veth by default)**. Enable it on nodes already using
 datapathv2; do not change ordinary Pods' datapath to enable this extension.
 Ordinary shared-IP allocations keep the existing CNI, routing, Service, NAT and
 QoS paths. Exclusive ENI nodes keep their existing ENI-only configuration.
-Netkit, RDMA and VF devices are outside this stage. Single- and multi-interface
+RDMA and VF devices are outside this mode. Netkit is a separate opt-in; see
+[the netkit guide](netkit.md) for its additional requirements. Single- and multi-interface
 trunk Pods use one Cilium endpoint and VLAN binding per veth. Use a policy image
 containing the built-in Terway datapath patches and the corresponding Terway
 image from this change. Updating only the policy image does not activate DP.

@@ -21,6 +21,9 @@ terway:
   # VLAN handling: filter (legacy TC), vlan (VLAN device), cilium (built-in DP).
   # cilium requires enableDatapathV2 and a drained node when switching modes.
   vlanStripType: filter
+  # Workload device: veth (default), netkit (L3; requires datapathv2 + cilium VLAN handling).
+  # Drain nodes before changing; netkit enables Cilium TCX and kube-proxy replacement.
+  podLinkType: veth
   networkPolicyProvider: ebpf
   enableNetworkPolicy: false
 
