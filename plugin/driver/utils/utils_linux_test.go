@@ -1259,7 +1259,7 @@ var _ = Describe("Utils", func() {
 					rule.Priority = 1000
 					rule.Family = netlink.FAMILY_V6
 					rule.Mark = 0
-					rule.Mask = 0
+					rule.Mask = new(uint32(0))
 
 					err = netlink.RuleAdd(rule)
 					Expect(err).NotTo(HaveOccurred())
@@ -1805,8 +1805,8 @@ var _ = Describe("Utils", func() {
 						act := u32.Actions[0].(*netlink.VlanAction)
 
 						Expect(act.Attrs().Action).Should(Equal(netlink.TC_ACT_PIPE))
-						Expect(act.Action).Should(Equal(netlink.TCA_VLAN_KEY_PUSH))
-						Expect(act.Vid).Should(Equal(uint16(4000)))
+						Expect(act.Action).Should(Equal(netlink.TCA_VLAN_ACT_PUSH))
+						Expect(act.VlanID).Should(Equal(uint16(4000)))
 					}
 				})
 				return nil

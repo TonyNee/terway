@@ -411,8 +411,8 @@ func configureIPv4Rules(ctx context.Context, eth0 netlink.Link, mark, mask, tabl
 	rule.Priority = rulePrio
 	rule.Family = netlink.FAMILY_V4
 	rule.Table = tableID
-	rule.Mark = mark
-	rule.Mask = mask
+	rule.Mark = uint32(mark)
+	rule.Mask = new(uint32(mask))
 
 	_, err = utils.EnsureIPRule(ctx, rule)
 	if err != nil {
@@ -482,8 +482,8 @@ func configureIPv6Rules(ctx context.Context, eth0 netlink.Link, mark, mask, tabl
 	rule.Priority = rulePrio
 	rule.Family = netlink.FAMILY_V6
 	rule.Table = tableID
-	rule.Mark = mark
-	rule.Mask = mask
+	rule.Mark = uint32(mark)
+	rule.Mask = new(uint32(mask))
 
 	_, err = utils.EnsureIPRule(ctx, rule)
 	if err != nil {

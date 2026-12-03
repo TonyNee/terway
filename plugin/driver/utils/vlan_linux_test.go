@@ -18,8 +18,8 @@ import (
 
 func TestLegacyVLANFilterMatch(t *testing.T) {
 	makePush := func() *netlink.U32 {
-		action := netlink.NewVlanKeyAction()
-		action.Action, action.Vid = netlink.TCA_VLAN_KEY_PUSH, 100
+		action := netlink.NewVlanAction()
+		action.Action, action.VlanID = netlink.TCA_VLAN_ACT_PUSH, 100
 		action.Attrs().Action = netlink.TC_ACT_PIPE
 		filter := &netlink.U32{FilterAttrs: netlink.FilterAttrs{LinkIndex: 10, Parent: netlink.HANDLE_MIN_EGRESS, Protocol: unix.ETH_P_IP, Priority: 50001}, Actions: []netlink.Action{action}}
 		tc.MatchSrc(filter, &net.IPNet{IP: net.ParseIP("192.0.2.1"), Mask: net.CIDRMask(32, 32)})
@@ -35,7 +35,7 @@ func TestLegacyVLANFilterMatch(t *testing.T) {
 		{"nil selector", func(f *netlink.U32) { f.Sel = nil }, false},
 		{"different source mask", func(f *netlink.U32) { f.Sel.Keys[0].Mask = 0xffffff00 }, false},
 		{"different source offset", func(f *netlink.U32) { f.Sel.Keys[0].Off = 16 }, false},
-		{"more actions", func(f *netlink.U32) { f.Actions = append(f.Actions, netlink.NewVlanKeyAction()) }, false},
+		{"more actions", func(f *netlink.U32) { f.Actions = append(f.Actions, netlink.NewVlanAction()) }, false},
 		{"QoS class", func(f *netlink.U32) { f.ClassId = 1 }, false},
 		{"different verdict", func(f *netlink.U32) { f.Actions[0].Attrs().Action = netlink.TC_ACT_OK }, false},
 		{"IPv6 old priority", func(f *netlink.U32) {

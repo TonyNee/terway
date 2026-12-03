@@ -54,10 +54,10 @@ func isLegacyVLANFilter(filter netlink.Filter, index int, parent uint32) bool {
 	}
 	if parent == netlink.HANDLE_MIN_INGRESS {
 		return u32.Priority == 20000 && u32.Protocol == uint16(netlink.VLAN_PROTOCOL_8021Q) &&
-			action.Action == netlink.TCA_VLAN_KEY_POP && action.Attrs().Action == netlink.TC_ACT_RECLASSIFY &&
+			action.Action == netlink.TCA_VLAN_ACT_POP && action.Attrs().Action == netlink.TC_ACT_RECLASSIFY &&
 			len(sel.Keys) == 1 && sel.Keys[0] == (netlink.TcU32Key{})
 	}
-	if action.Action != netlink.TCA_VLAN_KEY_PUSH || action.Attrs().Action != netlink.TC_ACT_PIPE || action.Vid == 0 || action.Vid > 4094 {
+	if action.Action != netlink.TCA_VLAN_ACT_PUSH || action.Attrs().Action != netlink.TC_ACT_PIPE || action.VlanID == 0 || action.VlanID > 4094 {
 		return false
 	}
 	var offsets []int32

@@ -774,7 +774,7 @@ func TestFindIPRule_WithMark(t *testing.T) {
 	err := testNS.Do(func(netNS ns.NetNS) error {
 		rule := netlink.NewRule()
 		rule.Mark = 100
-		rule.Mask = 0xFFFFFFFF
+		rule.Mask = new(uint32(0xFFFFFFFF))
 		rule.Priority = 1000
 
 		_, err := FindIPRule(rule)
@@ -785,7 +785,7 @@ func TestFindIPRule_WithMark(t *testing.T) {
 		testNS.Do(func(netNS ns.NetNS) error {
 			rule := netlink.NewRule()
 			rule.Mark = 100
-			rule.Mask = 0xFFFFFFFF
+			rule.Mask = new(uint32(0xFFFFFFFF))
 			_, _ = FindIPRule(rule)
 			return nil
 		})
@@ -1176,7 +1176,7 @@ func findVlanFilter(filters []netlink.Filter, proto uint16, priority uint16, vid
 			continue
 		}
 		act, ok := u32.Actions[0].(*netlink.VlanAction)
-		if !ok || act.Action != netlink.TCA_VLAN_KEY_PUSH || act.Vid != vid {
+		if !ok || act.Action != netlink.TCA_VLAN_ACT_PUSH || act.VlanID != vid {
 			continue
 		}
 		return true

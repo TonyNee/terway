@@ -213,7 +213,7 @@ func TestConfigureNetworkRulesWithNFTables(t *testing.T) {
 
 		foundIPRule := false
 		for _, r := range ipRules {
-			if r.Priority == 600 && r.Mark == 16 && r.Mask == 16 && r.Table == 100 {
+			if r.Priority == 600 && r.Mark == 16 && r.Mask != nil && *r.Mask == 16 && r.Table == 100 {
 				foundIPRule = true
 				break
 			}

@@ -445,10 +445,10 @@ func TestGcTCFiltersWithExistingFilter(t *testing.T) {
 		require.NoError(t, err)
 
 		// Create a U32 filter with VlanAction for IP 192.168.1.100 that should be GC'd
-		vlanAct := netlink.NewVlanKeyAction()
+		vlanAct := netlink.NewVlanAction()
 		vlanAct.Attrs().Action = netlink.TC_ACT_PIPE
-		vlanAct.Action = netlink.TCA_VLAN_KEY_PUSH
-		vlanAct.Vid = 100
+		vlanAct.Action = netlink.TCA_VLAN_ACT_PUSH
+		vlanAct.VlanID = 100
 
 		// IP 192.168.1.100 in big endian u32 format: 0xc0a80164
 		filter := &netlink.U32{
@@ -527,10 +527,10 @@ func TestGcTCFiltersKeepsExistingIP(t *testing.T) {
 		require.NoError(t, err)
 
 		// Create a U32 filter with VlanAction for IP 192.168.1.2 that should be KEPT
-		vlanAct := netlink.NewVlanKeyAction()
+		vlanAct := netlink.NewVlanAction()
 		vlanAct.Attrs().Action = netlink.TC_ACT_PIPE
-		vlanAct.Action = netlink.TCA_VLAN_KEY_PUSH
-		vlanAct.Vid = 100
+		vlanAct.Action = netlink.TCA_VLAN_ACT_PUSH
+		vlanAct.VlanID = 100
 
 		// IP 192.168.1.2 in big endian u32 format: 0xc0a80102
 		filter := &netlink.U32{
@@ -581,10 +581,10 @@ func TestGcTCFiltersKeepsExistingIP(t *testing.T) {
 // Keys are at offsets 8,12,16,20 in the IPv6 header (source address field).
 func ipv6VlanFilter(linkIndex int, ip net.IP, vid uint16) *netlink.U32 {
 	ip = ip.To16()
-	vlanAct := netlink.NewVlanKeyAction()
+	vlanAct := netlink.NewVlanAction()
 	vlanAct.Attrs().Action = netlink.TC_ACT_PIPE
-	vlanAct.Action = netlink.TCA_VLAN_KEY_PUSH
-	vlanAct.Vid = vid
+	vlanAct.Action = netlink.TCA_VLAN_ACT_PUSH
+	vlanAct.VlanID = vid
 
 	keys := make([]netlink.TcU32Key, 4)
 	for i := 0; i < 4; i++ {
@@ -698,10 +698,10 @@ func TestGcTCFilters_DualStack_SelectiveGC(t *testing.T) {
 		addClsact(t, link)
 
 		// IPv4 filter for 192.168.1.2 (alive) at priority 50001
-		vlanActV4 := netlink.NewVlanKeyAction()
+		vlanActV4 := netlink.NewVlanAction()
 		vlanActV4.Attrs().Action = netlink.TC_ACT_PIPE
-		vlanActV4.Action = netlink.TCA_VLAN_KEY_PUSH
-		vlanActV4.Vid = 100
+		vlanActV4.Action = netlink.TCA_VLAN_ACT_PUSH
+		vlanActV4.VlanID = 100
 		v4Filter := &netlink.U32{
 			FilterAttrs: netlink.FilterAttrs{
 				LinkIndex: link.Attrs().Index,
@@ -752,10 +752,10 @@ func TestGcTCFilters_DualStack_SelectiveGC(t *testing.T) {
 // ETH_P_IP and priority 50001, as older builds created.
 func legacyIPv6VlanFilter(linkIndex int, ip net.IP, vid uint16) *netlink.U32 {
 	ip = ip.To16()
-	vlanAct := netlink.NewVlanKeyAction()
+	vlanAct := netlink.NewVlanAction()
 	vlanAct.Attrs().Action = netlink.TC_ACT_PIPE
-	vlanAct.Action = netlink.TCA_VLAN_KEY_PUSH
-	vlanAct.Vid = vid
+	vlanAct.Action = netlink.TCA_VLAN_ACT_PUSH
+	vlanAct.VlanID = vid
 
 	keys := make([]netlink.TcU32Key, 4)
 	for i := 0; i < 4; i++ {

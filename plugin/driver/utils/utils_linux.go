@@ -222,7 +222,7 @@ func FindIPRule(rule *netlink.Rule) ([]netlink.Rule, error) {
 	var filterMask uint64
 	family := netlink.FAMILY_V4
 
-	if rule.Src == nil && rule.Dst == nil && rule.OifName == "" && rule.Mask == 0 && rule.Mark == 0 {
+	if rule.Src == nil && rule.Dst == nil && rule.OifName == "" && (rule.Mask == nil || *rule.Mask == 0) && rule.Mark == 0 {
 		return nil, errors.New("rule is empty")
 	}
 
@@ -246,11 +246,11 @@ func FindIPRule(rule *netlink.Rule) ([]netlink.Rule, error) {
 		filterMask = filterMask | netlink.RT_FILTER_PRIORITY
 	}
 
-	if rule.Mask >= 0 {
+	if rule.Mask != nil {
 		filterMask = filterMask | netlink.RT_FILTER_MASK
 	}
 
-	if rule.Mark >= 0 {
+	if rule.Mark != 0 || rule.Mask != nil {
 		filterMask = filterMask | netlink.RT_FILTER_MARK
 	}
 	return netlink.RuleListFiltered(family, rule, filterMask)
@@ -428,7 +428,7 @@ func EnsureVlanUntagger(ctx context.Context, link netlink.Link) error {
 				len(u32.Sel.Keys) == 1 && u32.Sel.Keys[0].Mask == 0x0 && u32.Sel.Keys[0].Off == 0x0 && u32.Sel.Keys[0].Val == 0x0 &&
 				len(u32.Actions) == 1 {
 				if action, ok := u32.Actions[0].(*netlink.VlanAction); ok {
-					if action.Action == netlink.TCA_VLAN_KEY_POP {
+					if action.Action == netlink.TCA_VLAN_ACT_POP {
 						return nil
 					}
 				}
@@ -436,8 +436,9 @@ func EnsureVlanUntagger(ctx context.Context, link netlink.Link) error {
 		}
 	}
 
-	vlanAct := netlink.NewVlanKeyAction()
-	vlanAct.Action = netlink.TCA_VLAN_KEY_POP
+	vlanAct := netlink.NewVlanAction()
+	vlanAct.Action = netlink.TCA_VLAN_ACT_POP
+	vlanAct.Attrs().Action = netlink.TC_ACT_RECLASSIFY
 	u32 := &netlink.U32{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: link.Attrs().Index,
@@ -487,10 +488,10 @@ func EnsureVlanTag(ctx context.Context, link netlink.Link, ipNetSet *terwayTypes
 			// ETH_P_IPV6 at the same priority slot.
 			priority = 50002
 		}
-		vlanAct := netlink.NewVlanKeyAction()
+		vlanAct := netlink.NewVlanAction()
 		vlanAct.Attrs().Action = netlink.TC_ACT_PIPE
-		vlanAct.Action = netlink.TCA_VLAN_KEY_PUSH
-		vlanAct.Vid = vid
+		vlanAct.Action = netlink.TCA_VLAN_ACT_PUSH
+		vlanAct.VlanID = vid
 		expect := &netlink.U32{
 			FilterAttrs: netlink.FilterAttrs{
 				LinkIndex: link.Attrs().Index,
@@ -514,13 +515,13 @@ func EnsureVlanTag(ctx context.Context, link netlink.Link, ipNetSet *terwayTypes
 			if !ok {
 				continue
 			}
-			if act.Action != netlink.TCA_VLAN_KEY_PUSH || act.Attrs().Action != netlink.TC_ACT_PIPE {
+			if act.Action != netlink.TCA_VLAN_ACT_PUSH || act.Attrs().Action != netlink.TC_ACT_PIPE {
 				continue
 			}
 			if !tc.Contain(u32.Sel.Keys, expect.Sel.Keys) {
 				continue
 			}
-			if act.Vid != vid {
+			if act.VlanID != vid {
 				err = FilterDel(ctx, u32)
 				if err != nil {
 					return err
