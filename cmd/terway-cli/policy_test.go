@@ -1095,7 +1095,10 @@ func Test_runCilium_ArgumentsAndEnvironment(t *testing.T) {
 	// Verify KPR arguments
 	assert.Contains(t, capturedArgs, "--kube-proxy-replacement=true")
 	assert.Contains(t, capturedArgs, "--bpf-lb-sock=true")
-	assert.Contains(t, capturedArgs, "--enable-node-port=true")
+	assert.Contains(t, capturedArgs, "--bpf-lb-sock-hostns-only=true")
+	for _, removed := range []string{"--enable-node-port=true", "--enable-host-port=true", "--enable-external-ips=true"} {
+		assert.NotContains(t, capturedArgs, removed, "Cilium no longer accepts individual KPR feature flags")
+	}
 
 	// Verify network policy arguments
 	assert.Contains(t, capturedArgs, "--enable-policy=default")

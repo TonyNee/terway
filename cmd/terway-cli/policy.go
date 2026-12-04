@@ -284,9 +284,8 @@ func runCilium(cfg *PolicyConfig) error {
 			args = append(args, "--kube-proxy-replacement=true")
 			args = append(args, "--bpf-lb-sock=true")
 			args = append(args, "--bpf-lb-sock-hostns-only=true")
-			args = append(args, "--enable-node-port=true")
-			args = append(args, "--enable-host-port=true")
-			args = append(args, "--enable-external-ips=true")
+			// Cilium enables NodePort, HostPort and ExternalIP handling through
+			// kube-proxy replacement; their individual flags were removed.
 		} else {
 			args = append(args, "--enable-health-check-nodeport=false")
 		}

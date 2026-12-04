@@ -59,6 +59,9 @@ func TestNetkitAgentArguments(t *testing.T) {
 	}
 	require.NotContains(t, captured, "--datapath-mode=veth")
 	require.NotContains(t, captured, "--enable-tcx=false")
+	for _, removed := range []string{"--enable-node-port=true", "--enable-host-port=true", "--enable-external-ips=true"} {
+		require.NotContains(t, captured, removed)
+	}
 	for _, arg := range []string{"--datapath-mode=veth", "--enable-tcx=false", "--enable-host-legacy-routing=true", "--kube-proxy-replacement=false", "--enable-endpoint-routes=false", "--bpf-lb-sock=false", "--enable-ipv4-masquerade=true", "--enable-bpf-tproxy=true", "--disable-per-package-lb=true"} {
 		extra = []string{arg}
 		captured = nil
