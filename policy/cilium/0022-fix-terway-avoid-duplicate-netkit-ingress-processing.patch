@@ -1,0 +1,573 @@
+From a41d78274d8c85248c958656a8bbf25bdac6e27d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Sun, 6 Dec 2026 14:27:49 +0800
+Subject: [PATCH 22/22] fix(terway): avoid duplicate netkit ingress processing
+
+---
+ .../network/ebpf/terway-datapath.rst          |  10 ++
+ bpf/include/bpf/config/lxc.h                  |   6 +
+ bpf/lib/local_delivery.h                      |  15 +-
+ bpf/tests/tc_redirect_lxc.h                   |  46 ++++-
+ .../tc_redirect_lxc_netkit_endpoint_routes.c  |   9 +
+ bpf/tests/tc_redirect_lxc_terway_netkit.c     |  10 ++
+ .../tc_redirect_lxc_terway_netkit_ingress.c   |  11 ++
+ bpf/tests/tc_terway_netkit_ingress.c          | 167 ++++++++++++++++++
+ pkg/datapath/config/endpoint.go               |  12 +-
+ pkg/datapath/config/endpoint_test.go          |  68 +++++++
+ pkg/datapath/config/lxc_config.go             |   9 +-
+ 11 files changed, 355 insertions(+), 8 deletions(-)
+ create mode 100644 bpf/tests/tc_redirect_lxc_netkit_endpoint_routes.c
+ create mode 100644 bpf/tests/tc_redirect_lxc_terway_netkit.c
+ create mode 100644 bpf/tests/tc_redirect_lxc_terway_netkit_ingress.c
+ create mode 100644 bpf/tests/tc_terway_netkit_ingress.c
+ create mode 100644 pkg/datapath/config/endpoint_test.go
+
+diff --git a/Documentation/network/ebpf/terway-datapath.rst b/Documentation/network/ebpf/terway-datapath.rst
+index fd58cee7ef..d8d4e2b000 100644
+--- a/Documentation/network/ebpf/terway-datapath.rst
++++ b/Documentation/network/ebpf/terway-datapath.rst
+@@ -116,6 +116,16 @@ BPF host routing, kube-proxy replacement, BPF masquerading when masquerading
+ is enabled, and no BPF TPROXY. Endpoint routes additionally require netkit
+ scrub support. This integration does not relax those startup checks.
+ 
++For local netkit traffic, Terway keeps the destination's ``cil_to_container``
++program attached for endpoint routes. With the Terway datapath enabled and
++both L7 proxy and Envoy configuration disabled, workload programs defer
++local ingress CT and policy enforcement to that destination program instead
++of also tail-calling its ingress policy at the source. This applies to both
++ordinary and trunk Terway endpoints; destination policy and token cleanup
++remain active. The optimization requires endpoint routes and a to-container
++program. Other configurations, host programs, and native-device programs
++retain their existing delivery paths.
++
+ Netkit traffic can reach the parent NIC without an ``ingress_ifindex``.
+ Source-IP lookup alone cannot identify the trunk binding after NAT. For
+ netkit only, an endpoint PRE hook records a node-local binding token in the
+diff --git a/bpf/include/bpf/config/lxc.h b/bpf/include/bpf/config/lxc.h
+index a60f7fef7d..8a346dd2d2 100644
+--- a/bpf/include/bpf/config/lxc.h
++++ b/bpf/include/bpf/config/lxc.h
+@@ -23,3 +23,9 @@ DECLARE_CONFIG(int, parent_dev_ifindex, "The endpoint's parent if index")
+ 
+ DECLARE_CONFIG(union v4addr, local_host_stack_ipv4, "IPv4 address for single host stack pass-through (default 169.254.20.10)")
+ #define LOCAL_HOST_STACK_IPV4 CONFIG(local_host_stack_ipv4) /* Backwards compatibility */
++
++/* Terway keeps a to-container program for endpoint routes. Without an L7
++ * proxy, local netkit traffic can enforce ingress there instead of also
++ * tail-calling the destination policy from the source endpoint.
++ */
++DECLARE_CONFIG(bool, terway_netkit_endpoint_ingress, "Enforce local Terway netkit ingress at the destination endpoint")
+diff --git a/bpf/lib/local_delivery.h b/bpf/lib/local_delivery.h
+index a8a92b239c..876da5e9c4 100644
+--- a/bpf/lib/local_delivery.h
++++ b/bpf/lib/local_delivery.h
+@@ -142,6 +142,14 @@ local_delivery(struct __ctx_buff *ctx, __u32 seclabel, __u32 magic,
+ 	       bool from_tunnel, __u32 cluster_id)
+ {
+ 	bool use_redirect_peer;
++	bool endpoint_ingress = false;
++
++#ifdef IS_BPF_LXC
++	/* Only Terway workload programs opt in. Native-device and host programs
++	 * retain their existing redirect-peer and policy-enforcement paths.
++	 */
++	endpoint_ingress = CONFIG(terway_netkit_endpoint_ingress);
++#endif
+ 
+ #ifdef LOCAL_DELIVERY_METRICS
+ 	/*
+@@ -179,7 +187,12 @@ local_delivery(struct __ctx_buff *ctx, __u32 seclabel, __u32 magic,
+ 	     * ingress (ingress_ifindex > 0); there we must enforce at the source
+ 	     * here instead.
+ 	     */
+-	    (!CONFIG(enable_netkit) || ctx_get_ingress_ifindex(ctx) > 0)) {
++	    (!CONFIG(enable_netkit) || ctx_get_ingress_ifindex(ctx) > 0 ||
++	     endpoint_ingress)) {
++		/* For opted-in local netkit traffic, the destination's primary
++		 * program performs ingress CT/policy once. Preserve the identity
++		 * needed by that program, just as for host-stack delivery.
++		 */
+ 		set_identity_mark(ctx, seclabel, magic);
+ 
+ # if !defined(ENABLE_NODEPORT)
+diff --git a/bpf/tests/tc_redirect_lxc.h b/bpf/tests/tc_redirect_lxc.h
+index fcbed37e8e..c8341fa0a8 100644
+--- a/bpf/tests/tc_redirect_lxc.h
++++ b/bpf/tests/tc_redirect_lxc.h
+@@ -37,13 +37,21 @@ void clear_records(void)
+ 	num_calls[RECORD_REDIRECT_PEER] = 0;
+ }
+ 
++#ifdef __CONFIG_TEST_RECEIVER
++static int receive_redirected_packet(struct __ctx_buff *ctx);
++#endif
++
+ /* Mocked out BPF helpers that we're intending to test usage of. */
+ int mock_ctx_redirect(const struct __ctx_buff *ctx __maybe_unused,
+ 		      int ifindex __maybe_unused,
+ 		      __u32 flags __maybe_unused)
+ {
+ 	num_calls[RECORD_REDIRECT]++;
++#ifdef __CONFIG_TEST_RECEIVER
++	return receive_redirected_packet((struct __ctx_buff *)ctx);
++#else
+ 	return CTX_ACT_REDIRECT;
++#endif
+ }
+ 
+ int mock_ctx_redirect_peer(const struct __ctx_buff *ctx __maybe_unused,
+@@ -123,6 +131,13 @@ mock_tail_call_dynamic(struct __ctx_buff *ctx __maybe_unused,
+ /* Load the appropriate BPF programs. */
+ #include "lib/bpf_lxc.h"
+ 
++#ifdef __CONFIG_TEST_RECEIVER
++static int receive_redirected_packet(struct __ctx_buff *ctx)
++{
++	return pod_receive_packet(ctx);
++}
++#endif
++
+ ASSIGN_CONFIG(bool, enable_bpf_host_routing, true)
+ 
+ /* Assign necessary load-time configs */
+@@ -142,6 +157,13 @@ ASSIGN_CONFIG(bool, enable_netkit, true)
+ ASSIGN_CONFIG(bool, enable_netkit, false)
+ #endif
+ 
++#ifdef __CONFIG_ENABLE_ENDPOINT_ROUTES
++ASSIGN_CONFIG(bool, enable_endpoint_routes, true)
++#endif
++#ifdef __CONFIG_TERWAY_NETKIT_ENDPOINT_INGRESS
++ASSIGN_CONFIG(bool, terway_netkit_endpoint_ingress, true)
++#endif
++
+ #include "lib/endpoint.h"
+ #include "lib/ipcache.h"
+ #include "lib/lb.h"
+@@ -202,13 +224,19 @@ int tc_redirect_lxc_ipv4_setup(struct __ctx_buff *ctx)
+ 			      (const __u8 *)ep_mac, (const __u8 *)node_mac);
+ 
+ 	clear_records();
++#ifdef __CONFIG_TEST_RECEIVER
++	policy_add_ingress_allow_all_entry();
++#endif
+ 	return pod_send_packet(ctx);
+ }
+ 
+ CHECK(PROG_TYPE, "tc_redirect_lxc_ipv4")
+ int tc_redirect_lxc_ipv4_check(__maybe_unused const struct __ctx_buff *ctx)
+ {
+-#ifdef __CONFIG_ENABLE_NETKIT
++#if defined(__CONFIG_TERWAY_NETKIT_ENDPOINT_INGRESS)
++	/* Destination ingress runs in cil_to_container, not in a source tail call. */
++	const unsigned int expected[RECORD__MAX] = {0, 1, 0};
++#elif defined(__CONFIG_ENABLE_NETKIT)
+ 	const unsigned int expected[RECORD__MAX] = {1, 1, 0};
+ #else
+ 	const unsigned int expected[RECORD__MAX] = {1, 0, 1};
+@@ -229,7 +257,11 @@ int tc_redirect_lxc_ipv4_check(__maybe_unused const struct __ctx_buff *ctx)
+ 
+ 	/* Should trigger CTX_ACT_REDIRECT */
+ 	status_code = data;
++#ifdef __CONFIG_TEST_RECEIVER
++	assert(*status_code == CTX_ACT_OK);
++#else
+ 	assert(*status_code == CTX_ACT_REDIRECT);
++#endif
+ 
+ 	/* Test redirect usage */
+ 	test_log(TEST_DRIVER_NAME ": num_calls %u/%u/%u (tailcall/redirect/redirect_peer)",
+@@ -312,13 +344,19 @@ int tc_redirect_lxc_ipv6_setup(struct __ctx_buff *ctx)
+ 			      (const __u8 *)ep_mac, (const __u8 *)node_mac);
+ 
+ 	clear_records();
++#ifdef __CONFIG_TEST_RECEIVER
++	policy_add_ingress_allow_all_entry();
++#endif
+ 	return pod_send_packet(ctx);
+ }
+ 
+ CHECK(PROG_TYPE, "tc_redirect_lxc_ipv6")
+ int tc_redirect_lxc_ipv6_check(__maybe_unused const struct __ctx_buff *ctx)
+ {
+-#ifdef __CONFIG_ENABLE_NETKIT
++#if defined(__CONFIG_TERWAY_NETKIT_ENDPOINT_INGRESS)
++	/* Destination ingress runs in cil_to_container, not in a source tail call. */
++	const unsigned int expected[RECORD__MAX] = {0, 1, 0};
++#elif defined(__CONFIG_ENABLE_NETKIT)
+ 	const unsigned int expected[RECORD__MAX] = {1, 1, 0};
+ #else
+ 	const unsigned int expected[RECORD__MAX] = {1, 0, 1};
+@@ -340,7 +378,11 @@ int tc_redirect_lxc_ipv6_check(__maybe_unused const struct __ctx_buff *ctx)
+ 
+ 	/* Should trigger CTX_ACT_REDIRECT */
+ 	status_code = data;
++#ifdef __CONFIG_TEST_RECEIVER
++	assert(*status_code == CTX_ACT_OK);
++#else
+ 	assert(*status_code == CTX_ACT_REDIRECT);
++#endif
+ 
+ 	/* Test redirect usage */
+ 	test_log(TEST_DRIVER_NAME ": num_calls %u/%u/%u (tailcall/redirect/redirect_peer)",
+diff --git a/bpf/tests/tc_redirect_lxc_netkit_endpoint_routes.c b/bpf/tests/tc_redirect_lxc_netkit_endpoint_routes.c
+new file mode 100644
+index 0000000000..42e5a9eaf0
+--- /dev/null
++++ b/bpf/tests/tc_redirect_lxc_netkit_endpoint_routes.c
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/* Copyright Authors of Cilium */
++
++#define __CONFIG_ENABLE_NETKIT
++#define __CONFIG_ENABLE_ENDPOINT_ROUTES
++
++#define ENABLE_IPV4 1
++#define ENABLE_IPV6 1
++#include "tc_redirect_lxc.h"
+diff --git a/bpf/tests/tc_redirect_lxc_terway_netkit.c b/bpf/tests/tc_redirect_lxc_terway_netkit.c
+new file mode 100644
+index 0000000000..2b95d727e6
+--- /dev/null
++++ b/bpf/tests/tc_redirect_lxc_terway_netkit.c
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/* Copyright Authors of Cilium */
++
++#define __CONFIG_ENABLE_NETKIT
++#define __CONFIG_ENABLE_ENDPOINT_ROUTES
++#define __CONFIG_TERWAY_NETKIT_ENDPOINT_INGRESS
++
++#define ENABLE_IPV4 1
++#define ENABLE_IPV6 1
++#include "tc_redirect_lxc.h"
+diff --git a/bpf/tests/tc_redirect_lxc_terway_netkit_ingress.c b/bpf/tests/tc_redirect_lxc_terway_netkit_ingress.c
+new file mode 100644
+index 0000000000..42d3680d1a
+--- /dev/null
++++ b/bpf/tests/tc_redirect_lxc_terway_netkit_ingress.c
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/* Copyright Authors of Cilium */
++
++#define __CONFIG_ENABLE_NETKIT
++#define __CONFIG_ENABLE_ENDPOINT_ROUTES
++#define __CONFIG_TERWAY_NETKIT_ENDPOINT_INGRESS
++#define __CONFIG_TEST_RECEIVER
++
++#define ENABLE_IPV4 1
++#define ENABLE_IPV6 1
++#include "tc_redirect_lxc.h"
+diff --git a/bpf/tests/tc_terway_netkit_ingress.c b/bpf/tests/tc_terway_netkit_ingress.c
+new file mode 100644
+index 0000000000..c29ca7ea9f
+--- /dev/null
++++ b/bpf/tests/tc_terway_netkit_ingress.c
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/* Copyright Authors of Cilium */
++
++#include <bpf/ctx/skb.h>
++#include "common.h"
++#include "pktgen.h"
++
++#define ENABLE_IPV4 1
++#define ENABLE_IPV6 1
++
++#include "lib/bpf_lxc.h"
++#include "lib/policy.h"
++
++ASSIGN_CONFIG(bool, enable_netkit, true)
++ASSIGN_CONFIG(bool, enable_bpf_host_routing, true)
++ASSIGN_CONFIG(bool, enable_endpoint_routes, true)
++ASSIGN_CONFIG(bool, terway_netkit_endpoint_ingress, true)
++ASSIGN_CONFIG(union v4addr, endpoint_ipv4, { .be32 = v4_pod_two })
++ASSIGN_CONFIG(union v6addr, endpoint_ipv6, { .addr = v6_pod_two_addr })
++
++#define SOURCE_ID 1234
++
++static const __u8 client_ipv6[16] = v6_pod_one_addr;
++static const __u8 server_ipv6[16] = v6_pod_two_addr;
++
++/* These packets model the plain redirect after local_delivery() has stamped
++ * the source identity. They must still pass through the destination's real
++ * ingress policy program: deferring the source tail call must not bypass it.
++ */
++static __always_inline int
++make_packet(struct __ctx_buff *ctx, bool ipv6, __be16 port)
++{
++	struct pktgen builder;
++	struct tcphdr *tcp;
++
++	pktgen__init(&builder, ctx);
++	if (ipv6)
++		tcp = pktgen__push_ipv6_tcp_packet(&builder, (__u8 *)mac_one, (__u8 *)mac_two,
++						  (__u8 *)client_ipv6, (__u8 *)server_ipv6,
++						  tcp_src_one, port);
++	else
++		tcp = pktgen__push_ipv4_tcp_packet(&builder, (__u8 *)mac_one, (__u8 *)mac_two,
++						  v4_pod_one, v4_pod_two, tcp_src_one, port);
++	if (!tcp)
++		return TEST_ERROR;
++	tcp->syn = 1;
++	if (!pktgen__push_data(&builder, default_data, sizeof(default_data)))
++		return TEST_ERROR;
++	pktgen__finish(&builder);
++	return 0;
++}
++
++static __always_inline int
++receive_packet(struct __ctx_buff *ctx, bool allow, __be16 port)
++{
++	policy_delete_ingress_all_entry();
++	if (allow)
++		policy_add_ingress_allow_l3_l4_entry(SOURCE_ID, IPPROTO_TCP, port, 0);
++	else
++		policy_add_ingress_deny_all_entry();
++	set_identity_mark(ctx, SOURCE_ID, MARK_MAGIC_IDENTITY);
++	return pod_receive_packet(ctx);
++}
++
++PKTGEN(PROG_TYPE, "terway_netkit_ingress_ipv4_allow")
++int ipv4_allow_pktgen(struct __ctx_buff *ctx)
++{
++	return make_packet(ctx, false, __bpf_htons(8040));
++}
++
++SETUP(PROG_TYPE, "terway_netkit_ingress_ipv4_allow")
++int ipv4_allow_setup(struct __ctx_buff *ctx)
++{
++	return receive_packet(ctx, true, __bpf_htons(8040));
++}
++
++CHECK(PROG_TYPE, "terway_netkit_ingress_ipv4_allow")
++int ipv4_allow_check(const struct __ctx_buff *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	__u32 *status = data;
++
++	test_init();
++	if ((void *)(status + 1) > data_end)
++		test_fatal("status code out of bounds");
++	assert(*status == CTX_ACT_OK);
++	test_finish();
++}
++
++PKTGEN(PROG_TYPE, "terway_netkit_ingress_ipv4_deny")
++int ipv4_deny_pktgen(struct __ctx_buff *ctx)
++{
++	return make_packet(ctx, false, __bpf_htons(8041));
++}
++
++SETUP(PROG_TYPE, "terway_netkit_ingress_ipv4_deny")
++int ipv4_deny_setup(struct __ctx_buff *ctx)
++{
++	return receive_packet(ctx, false, __bpf_htons(8041));
++}
++
++CHECK(PROG_TYPE, "terway_netkit_ingress_ipv4_deny")
++int ipv4_deny_check(const struct __ctx_buff *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	__u32 *status = data;
++
++	test_init();
++	if ((void *)(status + 1) > data_end)
++		test_fatal("status code out of bounds");
++	assert(*status == CTX_ACT_DROP);
++	test_finish();
++}
++
++PKTGEN(PROG_TYPE, "terway_netkit_ingress_ipv6_allow")
++int ipv6_allow_pktgen(struct __ctx_buff *ctx)
++{
++	return make_packet(ctx, true, __bpf_htons(8060));
++}
++
++SETUP(PROG_TYPE, "terway_netkit_ingress_ipv6_allow")
++int ipv6_allow_setup(struct __ctx_buff *ctx)
++{
++	return receive_packet(ctx, true, __bpf_htons(8060));
++}
++
++CHECK(PROG_TYPE, "terway_netkit_ingress_ipv6_allow")
++int ipv6_allow_check(const struct __ctx_buff *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	__u32 *status = data;
++
++	test_init();
++	if ((void *)(status + 1) > data_end)
++		test_fatal("status code out of bounds");
++	assert(*status == CTX_ACT_OK);
++	test_finish();
++}
++
++PKTGEN(PROG_TYPE, "terway_netkit_ingress_ipv6_deny")
++int ipv6_deny_pktgen(struct __ctx_buff *ctx)
++{
++	return make_packet(ctx, true, __bpf_htons(8061));
++}
++
++SETUP(PROG_TYPE, "terway_netkit_ingress_ipv6_deny")
++int ipv6_deny_setup(struct __ctx_buff *ctx)
++{
++	return receive_packet(ctx, false, __bpf_htons(8061));
++}
++
++CHECK(PROG_TYPE, "terway_netkit_ingress_ipv6_deny")
++int ipv6_deny_check(const struct __ctx_buff *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	__u32 *status = data;
++
++	test_init();
++	if ((void *)(status + 1) > data_end)
++		test_fatal("status code out of bounds");
++	assert(*status == CTX_ACT_DROP);
++	test_finish();
++}
+diff --git a/pkg/datapath/config/endpoint.go b/pkg/datapath/config/endpoint.go
+index b99df27625..545c2807f4 100644
+--- a/pkg/datapath/config/endpoint.go
++++ b/pkg/datapath/config/endpoint.go
+@@ -31,7 +31,7 @@ func Endpoint(ep endpoint.Config, lnc *Config) any {
+ 	}
+ 
+ 	cfg.InterfaceIfIndex = uint32(ep.GetIfIndex())
+-	cfg.ParentDevIfindex = int32(ep.GetParentIfIndex())
++	cfg.ParentDevIfIndex = int32(ep.GetParentIfIndex())
+ 
+ 	// Single host stack IP for pass-through when not using multi-host-stack map.
+ 	if len(option.Config.HostStackCIDRs) == 1 {
+@@ -53,6 +53,16 @@ func Endpoint(ep endpoint.Config, lnc *Config) any {
+ 	cfg.EnableNoServiceEndpointsRoutable = lnc.SvcRouteConfig.EnableNoServiceEndpointsRoutable
+ 	cfg.EnableExtendedIPProtocols = option.Config.EnableExtendedIPProtocols
+ 	cfg.EnableNetkit = lnc.DatapathIsNetkit
++	// The Terway chainer attaches a to-container program to every workload
++	// endpoint. With endpoint routes, a plain netkit redirect reaches that
++	// program, so local ingress need not also run in the source's tail call.
++	// Keep the upstream at-source workaround when an L7 proxy is enabled.
++	cfg.TerwayNetkitEndpointIngress = lnc.DatapathIsNetkit &&
++		ep.GetPropertyValue("terway-eni-index") != nil &&
++		option.Config.EnableTerwayDatapath && !option.Config.EnableL7Proxy &&
++		!option.Config.EnableEnvoyConfig &&
++		option.Config.EnableEndpointRoutes && !ep.IsHost() &&
++		ep.RequireEndpointRoute() && ep.RequireEgressProg()
+ 
+ 	if option.Config.EnableVTEP {
+ 		cfg.VTEPMask = byteorder.NetIPAddrToHost32(option.Config.VtepCidrMask)
+diff --git a/pkg/datapath/config/endpoint_test.go b/pkg/datapath/config/endpoint_test.go
+new file mode 100644
+index 0000000000..6684ff0a2e
+--- /dev/null
++++ b/pkg/datapath/config/endpoint_test.go
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package config
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/cilium/cilium/pkg/option"
++	"github.com/cilium/cilium/pkg/testutils"
++)
++
++type terwayNetkitEndpoint struct {
++	testutils.TestEndpoint
++	egress     bool
++	route      bool
++	properties map[string]any
++}
++
++func (e *terwayNetkitEndpoint) RequireEgressProg() bool    { return e.egress }
++func (e *terwayNetkitEndpoint) RequireEndpointRoute() bool { return e.route }
++
++func (e *terwayNetkitEndpoint) GetPropertyValue(key string) any { return e.properties[key] }
++
++func TestTerwayNetkitEndpointIngress(t *testing.T) {
++	previous := option.Config
++	t.Cleanup(func() { option.Config = previous })
++
++	for _, tt := range []struct {
++		name   string
++		change func(*option.DaemonConfig, *Config, *terwayNetkitEndpoint)
++		want   bool
++	}{
++		{name: "ordinary-eni", want: true},
++		{name: "trunk", want: true, change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) {
++			ep.properties["terway-vlan-id"] = "123"
++		}},
++		{name: "veth", change: func(_ *option.DaemonConfig, cfg *Config, _ *terwayNetkitEndpoint) { cfg.DatapathIsNetkit = false }},
++		{name: "no-terway-endpoint", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.properties = nil }},
++		{name: "datapath-disabled", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableTerwayDatapath = false }},
++		{name: "envoy-config", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableEnvoyConfig = true }},
++		{name: "l7-proxy", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableL7Proxy = true }},
++		{name: "endpoint-routes-disabled", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableEndpointRoutes = false }},
++		{name: "no-endpoint-route", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.route = false }},
++		{name: "no-ingress-program", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.egress = false }},
++		{name: "host", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) {
++			ep.TestEndpoint = testutils.NewTestHostEndpoint(t)
++		}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			cfg := *previous
++			cfg.EnableTerwayDatapath = true
++			cfg.EnableL7Proxy = false
++			cfg.EnableEnvoyConfig = false
++			cfg.EnableEndpointRoutes = true
++			option.Config = &cfg
++			lnc := &Config{DatapathIsNetkit: true}
++			ep := &terwayNetkitEndpoint{TestEndpoint: testutils.NewTestEndpoint(t), egress: true, route: true, properties: map[string]any{"terway-eni-index": "4"}}
++			if tt.change != nil {
++				tt.change(&cfg, lnc, ep)
++			}
++			got := Endpoint(ep, lnc).(*BPFLXC)
++			require.Equal(t, tt.want, got.TerwayNetkitEndpointIngress)
++		})
++	}
++}
+diff --git a/pkg/datapath/config/lxc_config.go b/pkg/datapath/config/lxc_config.go
+index c8d8c2d619..586888bf8b 100644
+--- a/pkg/datapath/config/lxc_config.go
++++ b/pkg/datapath/config/lxc_config.go
+@@ -62,7 +62,7 @@ type BPFLXC struct {
+ 	// Masquerade address for IPv6 traffic.
+ 	NATIPv6Masquerade types.V6Addr `config:"nat_ipv6_masquerade"`
+ 	// The endpoint's parent if index.
+-	ParentDevIfindex int32 `config:"parent_dev_ifindex"`
++	ParentDevIfIndex int32 `config:"parent_dev_ifindex"`
+ 	// The log level for policy verdicts in workload endpoints.
+ 	PolicyVerdictLogFilter uint32 `config:"policy_verdict_log_filter"`
+ 	// Whether to redirect to the proxy via cilium_net (hairpin) or via stack.
+@@ -71,6 +71,8 @@ type BPFLXC struct {
+ 	RtInfo uint32 `config:"rt_info"`
+ 	// The endpoint's security label.
+ 	SecurityLabel uint32 `config:"security_label"`
++	// Enforce local Terway netkit ingress at the destination endpoint.
++	TerwayNetkitEndpointIngress bool `config:"terway_netkit_endpoint_ingress"`
+ 	// Port number used for the overlay network.
+ 	TunnelPort uint16 `config:"tunnel_port"`
+ 	// The identifier of the tunnel protocol used for the overlay network.
+@@ -87,8 +89,7 @@ func NewBPFLXC(node Node) *BPFLXC {
+ 		cast[types.V6Addr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
+ 		0x0, 0x0, 0x0, false, 0x0,
+ 		cast[types.MACAddr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
+-		cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}),
+-		cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}),
++		cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}), cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}),
+ 		cast[types.V6Addr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
+-		0, 0x0, false, 0x0, 0x0, 0x0, 0x0, 0x0, node}
++		0, 0x0, false, 0x0, 0x0, false, 0x0, 0x0, 0x0, node}
+ }
+-- 
+2.50.1 (Apple Git-155)
+
