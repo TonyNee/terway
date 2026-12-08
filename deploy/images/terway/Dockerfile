@@ -1,4 +1,4 @@
-ARG TERWAY_POLICY_IMAGE=crpi-m73cyoqkgaj4368u.cn-hangzhou.personal.cr.aliyuncs.com/default483925/terway:policy-6fbfb605@sha256:7542de7618175df02e27efc1b2c3119f23fd511357f7c764e159376e518a8501
+ARG TERWAY_POLICY_IMAGE=crpi-m73cyoqkgaj4368u.cn-hangzhou.personal.cr.aliyuncs.com/default483925/terway:policy-0d0baaa9@sha256:1483babda777fc0f62a960b46ac51ce0c0492442c9210ee8d158bfe5457547be
 ARG UBUNTU_IMAGE=registry.cn-hangzhou.aliyuncs.com/acs/ubuntu:24.04-update
 ARG CILIUM_LLVM_IMAGE=quay.io/cilium/cilium-llvm:19.1.7-1788264345-cbe387d@sha256:9dbf0536ebf99f08bb3989faa8d85aef7345552f322bd745898a6116eef11a6d
 ARG CILIUM_BPFTOOL_IMAGE=quay.io/cilium/cilium-bpftool:7.8.1-1792661649-b17dbf1@sha256:98d03da2a4fad5510ac5903b022b45a09040697fb5f80e50784b204e521317ea
