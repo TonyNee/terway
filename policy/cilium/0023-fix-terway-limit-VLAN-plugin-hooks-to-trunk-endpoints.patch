@@ -1,0 +1,516 @@
+From f7434fbc687e303b7e727dd7e988f259b7e5a3ad Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Tue, 8 Dec 2026 15:20:46 +0800
+Subject: [PATCH 23/23] fix(terway): limit VLAN plugin hooks to trunk endpoints
+
+---
+ .../network/ebpf/terway-datapath.rst          |  12 ++
+ bpf/bpf_lxc.c                                 |   7 ++
+ bpf/include/bpf/config/lxc.h                  |   2 +
+ bpf/tests/tc_terway_netkit_ingress.c          |   5 +
+ bpf/tests/tc_terway_netkit_ordinary.c         | 113 ++++++++++++++++++
+ pkg/datapath/config/endpoint.go               |   9 ++
+ pkg/datapath/config/endpoint_test.go          |  22 ++--
+ pkg/datapath/config/lxc_config.go             |   5 +-
+ pkg/datapath/loader/endpoint.go               |   4 +
+ pkg/datapath/loader/terway.go                 |  23 ++++
+ pkg/datapath/loader/terway_privileged_test.go |  42 +++++++
+ pkg/datapath/loader/terway_test.go            |  55 +++++++++
+ 12 files changed, 288 insertions(+), 11 deletions(-)
+ create mode 100644 bpf/tests/tc_terway_netkit_ordinary.c
+
+diff --git a/Documentation/network/ebpf/terway-datapath.rst b/Documentation/network/ebpf/terway-datapath.rst
+index d8d4e2b000..927cacfc8b 100644
+--- a/Documentation/network/ebpf/terway-datapath.rst
++++ b/Documentation/network/ebpf/terway-datapath.rst
+@@ -137,6 +137,18 @@ The four low bits remain available for Cilium's proxy and NodePort flags;
+ bits before delivery. Existing veth hooks do not use these additional hooks
+ or metadata.
+ 
++Only endpoints with a nonzero persisted trunk VLAN binding participate in
++workload VLAN plugin instrumentation. Ordinary shared-ENI endpoints do not
++request or load VLAN plugin hooks, dispatchers, or VLAN map lookups. The
++selection is per endpoint and does not mutate the node's plugin registry,
++so creating or restoring an ordinary endpoint cannot disable trunk hooks.
++On ordinary Terway netkit endpoints, the existing Cilium entrypoints clear
++inherited token bits directly, preserving the four low Cilium flags. This
++also protects trunk-to-ordinary delivery and forwarded packets without an
++endpoint VLAN extension. The node-level native-device hooks remain available
++for trunk VLAN handling and retain their parent, owner, and address checks.
++Local ingress CT/policy enforcement is unchanged.
++
+ Only marked trunk netkit bindings allocate tokens and persist the
+ ``terway-netkit`` endpoint property. Ordinary netkit interfaces do not query
+ the Terway backend or receive a token. At most 4095 trunk netkit interfaces
+diff --git a/bpf/bpf_lxc.c b/bpf/bpf_lxc.c
+index d61ebd2837..9d28362ffc 100644
+--- a/bpf/bpf_lxc.c
++++ b/bpf/bpf_lxc.c
+@@ -19,6 +19,7 @@
+ 
+ #define USE_LOOPBACK_LB		1
+ 
++#include "lib/terway_meta.h"
+ #include "lib/auth.h"
+ #include "lib/tailcall.h"
+ #include "lib/common.h"
+@@ -1796,6 +1797,9 @@ int cil_from_container(struct __ctx_buff *ctx)
+ 	int ret;
+ 	bool valid_ethertype = validate_ethertype(ctx, &proto);
+ 
++	if (CONFIG(terway_netkit_ordinary))
++		ctx->tc_index &= ~TERWAY_TOKEN_MASK;
++
+ 	bpf_clear_meta(ctx);
+ 	check_and_store_ip_trace_id(ctx);
+ 
+@@ -2639,6 +2643,9 @@ int cil_to_container(struct __ctx_buff *ctx)
+ 	__be16 proto;
+ 	int ret;
+ 
++	if (CONFIG(terway_netkit_ordinary))
++		ctx->tc_index &= ~TERWAY_TOKEN_MASK;
++
+ 	if (!validate_ethertype(ctx, &proto)) {
+ 		ret = DROP_UNSUPPORTED_L2;
+ 		goto out;
+diff --git a/bpf/include/bpf/config/lxc.h b/bpf/include/bpf/config/lxc.h
+index 8a346dd2d2..256c445fd8 100644
+--- a/bpf/include/bpf/config/lxc.h
++++ b/bpf/include/bpf/config/lxc.h
+@@ -29,3 +29,5 @@ DECLARE_CONFIG(union v4addr, local_host_stack_ipv4, "IPv4 address for single hos
+  * tail-calling the destination policy from the source endpoint.
+  */
+ DECLARE_CONFIG(bool, terway_netkit_endpoint_ingress, "Enforce local Terway netkit ingress at the destination endpoint")
++
++DECLARE_CONFIG(bool, terway_netkit_ordinary, "Clear inherited VLAN tokens at ordinary Terway netkit endpoints without plugin hooks")
+diff --git a/bpf/tests/tc_terway_netkit_ingress.c b/bpf/tests/tc_terway_netkit_ingress.c
+index c29ca7ea9f..f40c8cefc5 100644
+--- a/bpf/tests/tc_terway_netkit_ingress.c
++++ b/bpf/tests/tc_terway_netkit_ingress.c
+@@ -15,6 +15,7 @@ ASSIGN_CONFIG(bool, enable_netkit, true)
+ ASSIGN_CONFIG(bool, enable_bpf_host_routing, true)
+ ASSIGN_CONFIG(bool, enable_endpoint_routes, true)
+ ASSIGN_CONFIG(bool, terway_netkit_endpoint_ingress, true)
++ASSIGN_CONFIG(bool, terway_netkit_ordinary, true)
+ ASSIGN_CONFIG(union v4addr, endpoint_ipv4, { .be32 = v4_pod_two })
+ ASSIGN_CONFIG(union v6addr, endpoint_ipv6, { .addr = v6_pod_two_addr })
+ 
+@@ -58,6 +59,10 @@ receive_packet(struct __ctx_buff *ctx, bool allow, __be16 port)
+ 		policy_add_ingress_allow_l3_l4_entry(SOURCE_ID, IPPROTO_TCP, port, 0);
+ 	else
+ 		policy_add_ingress_deny_all_entry();
++	/* Model a local trunk source arriving at an ordinary destination with no
++	 * VLAN extension. Cleanup must not bypass either allow or deny policy.
++	 */
++	ctx->tc_index = (123 << TERWAY_TOKEN_SHIFT) | TC_INDEX_F_SKIP_HEALTH_CHECK;
+ 	set_identity_mark(ctx, SOURCE_ID, MARK_MAGIC_IDENTITY);
+ 	return pod_receive_packet(ctx);
+ }
+diff --git a/bpf/tests/tc_terway_netkit_ordinary.c b/bpf/tests/tc_terway_netkit_ordinary.c
+new file mode 100644
+index 0000000000..477cf9a34d
+--- /dev/null
++++ b/bpf/tests/tc_terway_netkit_ordinary.c
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/* Copyright Authors of Cilium */
++
++#include <bpf/ctx/skb.h>
++#include "common.h"
++#include "pktgen.h"
++
++#define ENABLE_IPV4 1
++#include "lib/bpf_lxc.h"
++
++ASSIGN_CONFIG(bool, enable_netkit, true)
++ASSIGN_CONFIG(bool, terway_netkit_ordinary, true)
++
++struct {
++	__uint(type, BPF_MAP_TYPE_ARRAY);
++	__type(key, __u32);
++	__type(value, __u32);
++	__uint(max_entries, 1);
++} observed_token __section_maps_btf;
++
++/* BPF_PROG_TEST_RUN does not export tc_index through ctx_out. Record it in
++ * the same invocation immediately after the real entrypoint returns.
++ */
++static __always_inline int observe_token(struct __ctx_buff *ctx, int ret)
++{
++	__u32 zero = 0, token = ctx->tc_index;
++
++	map_update_elem(&observed_token, &zero, &token, BPF_ANY);
++	return ret;
++}
++
++/* No VLAN plugin is loaded. Even non-IP packets must lose an inherited trunk
++ * token while retaining Cilium's low flag bits at either ordinary endpoint.
++ */
++static __always_inline int make_arp(struct __ctx_buff *ctx)
++{
++	struct pktgen builder;
++	struct ethhdr *eth;
++
++	pktgen__init(&builder, ctx);
++	eth = pktgen__push_ethhdr(&builder);
++	if (!eth)
++		return TEST_ERROR;
++	ethhdr__set_macs(eth, (__u8 *)mac_one, (__u8 *)mac_two);
++	if (!pktgen__push_default_arphdr_ethernet(&builder))
++		return TEST_ERROR;
++	pktgen__finish(&builder);
++	return 0;
++}
++
++PKTGEN(PROG_TYPE, "ordinary_netkit_egress_clears_token")
++int egress_pktgen(struct __ctx_buff *ctx)
++{
++	return make_arp(ctx);
++}
++
++SETUP(PROG_TYPE, "ordinary_netkit_egress_clears_token")
++int egress_setup(struct __ctx_buff *ctx)
++{
++	ctx->tc_index = TERWAY_TOKEN_MASK | TC_INDEX_F_SKIP_HEALTH_CHECK;
++	return observe_token(ctx, cil_from_container(ctx));
++}
++
++CHECK(PROG_TYPE, "ordinary_netkit_egress_clears_token")
++int egress_check(const struct __ctx_buff *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	__u32 *status = data;
++	__u32 zero = 0, *token;
++
++	test_init();
++	if ((void *)(status + 1) > data_end)
++		test_fatal("status code out of bounds");
++	assert(*status == CTX_ACT_OK);
++	token = map_lookup_elem(&observed_token, &zero);
++	assert(token);
++	if (token)
++		assert(*token == TC_INDEX_F_SKIP_HEALTH_CHECK);
++	test_finish();
++}
++
++PKTGEN(PROG_TYPE, "ordinary_netkit_ingress_clears_token")
++int ingress_pktgen(struct __ctx_buff *ctx)
++{
++	return make_arp(ctx);
++}
++
++SETUP(PROG_TYPE, "ordinary_netkit_ingress_clears_token")
++int ingress_setup(struct __ctx_buff *ctx)
++{
++	ctx->tc_index = TERWAY_TOKEN_MASK | TC_INDEX_F_SKIP_HEALTH_CHECK;
++	return observe_token(ctx, cil_to_container(ctx));
++}
++
++CHECK(PROG_TYPE, "ordinary_netkit_ingress_clears_token")
++int ingress_check(const struct __ctx_buff *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	__u32 *status = data;
++	__u32 zero = 0, *token;
++
++	test_init();
++	if ((void *)(status + 1) > data_end)
++		test_fatal("status code out of bounds");
++	assert(*status == CTX_ACT_OK);
++	token = map_lookup_elem(&observed_token, &zero);
++	assert(token);
++	if (token)
++		assert(*token == TC_INDEX_F_SKIP_HEALTH_CHECK);
++	test_finish();
++}
+diff --git a/pkg/datapath/config/endpoint.go b/pkg/datapath/config/endpoint.go
+index 545c2807f4..60c6ec21e4 100644
+--- a/pkg/datapath/config/endpoint.go
++++ b/pkg/datapath/config/endpoint.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/cilium/cilium/pkg/byteorder"
+ 	endpoint "github.com/cilium/cilium/pkg/endpoint/types"
+ 	"github.com/cilium/cilium/pkg/option"
++	"github.com/cilium/cilium/pkg/terway"
+ )
+ 
+ // Endpoint returns a [BPFLXC] for an Endpoint.
+@@ -64,6 +65,14 @@ func Endpoint(ep endpoint.Config, lnc *Config) any {
+ 		option.Config.EnableEndpointRoutes && !ep.IsHost() &&
+ 		ep.RequireEndpointRoute() && ep.RequireEgressProg()
+ 
++	// Ordinary endpoints have no VLAN plugin hooks, but packets from a local
++	// trunk endpoint must not carry its token into or back out of the Pod.
++	binding, present, err := terway.ParseBinding(ep.GetPropertyValue)
++	cfg.TerwayNetkitOrdinary = lnc.DatapathIsNetkit &&
++		option.Config.EnableTerwayDatapath && !ep.IsHost() &&
++		err == nil &&
++		(!present || binding.VLAN == 0)
++
+ 	if option.Config.EnableVTEP {
+ 		cfg.VTEPMask = byteorder.NetIPAddrToHost32(option.Config.VtepCidrMask)
+ 	}
+diff --git a/pkg/datapath/config/endpoint_test.go b/pkg/datapath/config/endpoint_test.go
+index 6684ff0a2e..ed676e0fe9 100644
+--- a/pkg/datapath/config/endpoint_test.go
++++ b/pkg/datapath/config/endpoint_test.go
+@@ -29,22 +29,23 @@ func TestTerwayNetkitEndpointIngress(t *testing.T) {
+ 	t.Cleanup(func() { option.Config = previous })
+ 
+ 	for _, tt := range []struct {
+-		name   string
+-		change func(*option.DaemonConfig, *Config, *terwayNetkitEndpoint)
+-		want   bool
++		name     string
++		change   func(*option.DaemonConfig, *Config, *terwayNetkitEndpoint)
++		want     bool
++		ordinary bool
+ 	}{
+-		{name: "ordinary-eni", want: true},
++		{name: "ordinary-eni", want: true, ordinary: true},
+ 		{name: "trunk", want: true, change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) {
+ 			ep.properties["terway-vlan-id"] = "123"
+ 		}},
+ 		{name: "veth", change: func(_ *option.DaemonConfig, cfg *Config, _ *terwayNetkitEndpoint) { cfg.DatapathIsNetkit = false }},
+-		{name: "no-terway-endpoint", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.properties = nil }},
++		{name: "no-terway-endpoint", ordinary: true, change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.properties = nil }},
+ 		{name: "datapath-disabled", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableTerwayDatapath = false }},
+-		{name: "envoy-config", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableEnvoyConfig = true }},
+-		{name: "l7-proxy", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableL7Proxy = true }},
+-		{name: "endpoint-routes-disabled", change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableEndpointRoutes = false }},
+-		{name: "no-endpoint-route", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.route = false }},
+-		{name: "no-ingress-program", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.egress = false }},
++		{name: "envoy-config", ordinary: true, change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableEnvoyConfig = true }},
++		{name: "l7-proxy", ordinary: true, change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableL7Proxy = true }},
++		{name: "endpoint-routes-disabled", ordinary: true, change: func(cfg *option.DaemonConfig, _ *Config, _ *terwayNetkitEndpoint) { cfg.EnableEndpointRoutes = false }},
++		{name: "no-endpoint-route", ordinary: true, change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.route = false }},
++		{name: "no-ingress-program", ordinary: true, change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) { ep.egress = false }},
+ 		{name: "host", change: func(_ *option.DaemonConfig, _ *Config, ep *terwayNetkitEndpoint) {
+ 			ep.TestEndpoint = testutils.NewTestHostEndpoint(t)
+ 		}},
+@@ -63,6 +64,7 @@ func TestTerwayNetkitEndpointIngress(t *testing.T) {
+ 			}
+ 			got := Endpoint(ep, lnc).(*BPFLXC)
+ 			require.Equal(t, tt.want, got.TerwayNetkitEndpointIngress)
++			require.Equal(t, tt.ordinary, got.TerwayNetkitOrdinary)
+ 		})
+ 	}
+ }
+diff --git a/pkg/datapath/config/lxc_config.go b/pkg/datapath/config/lxc_config.go
+index 586888bf8b..d5bd7d1335 100644
+--- a/pkg/datapath/config/lxc_config.go
++++ b/pkg/datapath/config/lxc_config.go
+@@ -73,6 +73,9 @@ type BPFLXC struct {
+ 	SecurityLabel uint32 `config:"security_label"`
+ 	// Enforce local Terway netkit ingress at the destination endpoint.
+ 	TerwayNetkitEndpointIngress bool `config:"terway_netkit_endpoint_ingress"`
++	// Clear inherited VLAN tokens at ordinary Terway netkit endpoints without
++	// plugin hooks.
++	TerwayNetkitOrdinary bool `config:"terway_netkit_ordinary"`
+ 	// Port number used for the overlay network.
+ 	TunnelPort uint16 `config:"tunnel_port"`
+ 	// The identifier of the tunnel protocol used for the overlay network.
+@@ -91,5 +94,5 @@ func NewBPFLXC(node Node) *BPFLXC {
+ 		cast[types.MACAddr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
+ 		cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}), cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}),
+ 		cast[types.V6Addr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
+-		0, 0x0, false, 0x0, 0x0, false, 0x0, 0x0, 0x0, node}
++		0, 0x0, false, 0x0, 0x0, false, false, 0x0, 0x0, 0x0, node}
+ }
+diff --git a/pkg/datapath/loader/endpoint.go b/pkg/datapath/loader/endpoint.go
+index d36927fbae..5722d5fd31 100644
+--- a/pkg/datapath/loader/endpoint.go
++++ b/pkg/datapath/loader/endpoint.go
+@@ -196,6 +196,10 @@ func reloadEndpoint(ctx context.Context, logger *slog.Logger, reg *registry.MapR
+ 	db *statedb.DB, devices statedb.Table[*tables.Device], rm *routeReconciler.DesiredRouteManager,
+ 	ep endpoint.Endpoint, lnc *config.Config, spec *ebpf.CollectionSpec) error {
+ 
++	lnc, err := terwayEndpointConfig(ep, lnc)
++	if err != nil {
++		return err
++	}
+ 	var obj lxcObjects
+ 	commit, cleanup, err := collLoader.LoadAndAssign(ctx, logger, &obj, spec, &bpf.CollectionOptions{
+ 		MapRegistry: reg,
+diff --git a/pkg/datapath/loader/terway.go b/pkg/datapath/loader/terway.go
+index 4dad894664..77610edf08 100644
+--- a/pkg/datapath/loader/terway.go
++++ b/pkg/datapath/loader/terway.go
+@@ -7,6 +7,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"log/slog"
++	"maps"
+ 	"os"
+ 	"path/filepath"
+ 	"sync"
+@@ -17,11 +18,13 @@ import (
+ 
+ 	"github.com/cilium/cilium/api/v1/datapathplugins"
+ 	"github.com/cilium/cilium/pkg/bpf"
++	"github.com/cilium/cilium/pkg/datapath/config"
+ 	"github.com/cilium/cilium/pkg/datapath/connector"
+ 	ipsectypes "github.com/cilium/cilium/pkg/datapath/linux/ipsec/types"
+ 	"github.com/cilium/cilium/pkg/datapath/linux/probes"
+ 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
+ 	plugin "github.com/cilium/cilium/pkg/datapath/plugins/types"
++	endpoint "github.com/cilium/cilium/pkg/endpoint/types"
+ 	api_v2alpha1 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2alpha1"
+ 	"github.com/cilium/cilium/pkg/maps/terwaymap"
+ 	"github.com/cilium/cilium/pkg/option"
+@@ -83,6 +86,26 @@ func (p *terwayPlugin) PrepareCollection(_ context.Context, req *datapathplugins
+ 	return resp, nil
+ }
+ 
++// terwayEndpointConfig scopes VLAN instrumentation to the endpoint's persisted
++// trunk binding. Clone the node configuration so ordinary endpoints cannot
++// remove the plugin from concurrent trunk or native-device loads.
++func terwayEndpointConfig(ep endpoint.Config, lnc *config.Config) (*config.Config, error) {
++	if _, enabled := lnc.Plugins[terway.PluginName]; !enabled {
++		return lnc, nil
++	}
++	binding, present, err := terway.ParseBinding(ep.GetPropertyValue)
++	if err != nil {
++		return nil, fmt.Errorf("select Terway endpoint datapath: %w", err)
++	}
++	if present && binding.VLAN != 0 {
++		return lnc, nil
++	}
++	cfg := *lnc
++	cfg.Plugins = maps.Clone(lnc.Plugins)
++	delete(cfg.Plugins, terway.PluginName)
++	return &cfg, nil
++}
++
+ func (p *terwayPlugin) collectionSpec(ctx context.Context) (*ebpf.CollectionSpec, error) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+diff --git a/pkg/datapath/loader/terway_privileged_test.go b/pkg/datapath/loader/terway_privileged_test.go
+index e7c3253d96..5fbb76caa4 100644
+--- a/pkg/datapath/loader/terway_privileged_test.go
++++ b/pkg/datapath/loader/terway_privileged_test.go
+@@ -539,3 +539,45 @@ func TestPrivilegedTerwayNetkitDeliveryClearsToken(t *testing.T) {
+ 	require.NoError(t, endpoint.Maps["tw_netkit_trace"].Lookup(uint32(0), &trace))
+ 	require.Equal(t, uint32(5), trace[3], "clear token before delivery while preserving Cilium flags")
+ }
++
++// Upgrading an existing ordinary endpoint must purge its old VLAN extension
++// pins, not just stop requesting hooks for newly created Pods.
++func TestPrivilegedTerwayEndpointPluginScope(t *testing.T) {
++	testutils.PrivilegedTest(t)
++	p := newTerwayTestPrograms(t, 0, [4]byte{}, terwayTestOptions{netkit: true})
++	spec := loadTerwayTestSpec(t, "test-progs/bpf_terway_base.c")
++	spec.Programs = map[string]*ebpf.ProgramSpec{
++		"cil_from_container": spec.Programs["cil_from_container"],
++		"cil_to_container":   spec.Programs["cil_to_container"],
++	}
++	pins := testutils.TempBPFFS(t)
++	pluginPins := filepath.Join(pins, "endpoint-plugins")
++	loader := newBPFCollectionLoader(true, filepath.Join(pins, "operations"))
++	node := &config.Config{Plugins: plugin.Plugins{p.plugin.Name(): p.plugin}}
++	attachment := &datapathplugins.AttachmentContext{Context: &datapathplugins.AttachmentContext_Lxc{Lxc: &datapathplugins.AttachmentContext_LXC{
++		Iface: &datapathplugins.AttachmentContext_InterfaceInfo{Name: "tw-pod"},
++	}}}
++	for _, trunk := range []bool{true, false, true} {
++		var properties map[string]any
++		if trunk {
++			properties = (terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01", Netkit: true}).Properties()
++		}
++		cfg, err := terwayEndpointConfig(&terwayHookEndpoint{properties: properties}, node)
++		require.NoError(t, err)
++		coll, commit, cleanup, err := loader.Load(t.Context(), hivetest.Logger(t), spec.Copy(), &bpf.CollectionOptions{}, cfg, attachment, pluginPins)
++		require.NoError(t, maybeReportVerifierError(err))
++		require.NoError(t, commit())
++		cleanup()
++		t.Cleanup(coll.Close)
++		if trunk {
++			hooks, err := os.ReadDir(filepath.Join(pluginPins, terway.PluginName, "hooks"))
++			require.NoError(t, err)
++			require.Len(t, hooks, 2)
++		} else {
++			children, err := os.ReadDir(pluginPins)
++			require.NoError(t, err)
++			require.Empty(t, children, "ordinary endpoints must retain no VLAN extension pins")
++		}
++		require.Contains(t, node.Plugins, terway.PluginName, "preserve native-device and other trunk hooks")
++	}
++}
+diff --git a/pkg/datapath/loader/terway_test.go b/pkg/datapath/loader/terway_test.go
+index 844943eb9e..103f8544d7 100644
+--- a/pkg/datapath/loader/terway_test.go
++++ b/pkg/datapath/loader/terway_test.go
+@@ -10,9 +10,13 @@ import (
+ 	"github.com/stretchr/testify/require"
+ 
+ 	"github.com/cilium/cilium/api/v1/datapathplugins"
++	"github.com/cilium/cilium/pkg/datapath/config"
+ 	"github.com/cilium/cilium/pkg/datapath/connector"
+ 	connectorfake "github.com/cilium/cilium/pkg/datapath/connector/fake"
++	plugin "github.com/cilium/cilium/pkg/datapath/plugins/types"
+ 	"github.com/cilium/cilium/pkg/option"
++	"github.com/cilium/cilium/pkg/terway"
++	"github.com/cilium/cilium/pkg/testutils"
+ )
+ 
+ func TestTerwayHookSelection(t *testing.T) {
+@@ -97,3 +101,54 @@ func TestTerwayNetkitEndpointHooks(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// The same persisted properties are used after endpoint restore and during
++// normal CNI creation. Selecting one endpoint must not mutate the node map.
++type terwayHookEndpoint struct {
++	testutils.TestEndpoint
++	properties map[string]any
++}
++
++func (ep *terwayHookEndpoint) GetPropertyValue(key string) any { return ep.properties[key] }
++
++func TestTerwayEndpointPluginScope(t *testing.T) {
++	trunk := terway.Binding{VLAN: 42, ParentMAC: "02:00:00:00:00:01", Netkit: true}
++	for _, tt := range []struct {
++		name          string
++		properties    map[string]any
++		want, wantErr bool
++	}{
++		{name: "ordinary"},
++		{name: "ordinary-eni", properties: map[string]any{"terway-eni-index": "2"}},
++		{name: "legacy-zero-vlan", properties: (terway.Binding{ParentMAC: trunk.ParentMAC}).Properties()},
++		{name: "trunk-netkit", properties: trunk.Properties(), want: true},
++		{name: "trunk-veth", properties: (terway.Binding{VLAN: 42, ParentMAC: trunk.ParentMAC}).Properties(), want: true},
++		{name: "invalid-vlan", properties: map[string]any{terway.VLANProperty: "broken"}, wantErr: true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			vlan, other := &terwayPlugin{}, &terwayPlugin{}
++			node := &config.Config{Plugins: plugin.Plugins{terway.PluginName: vlan, "other": other}}
++			ep := &terwayHookEndpoint{properties: tt.properties}
++			cfg, err := terwayEndpointConfig(ep, node)
++			require.Equal(t, tt.wantErr, err != nil)
++			require.Same(t, vlan, node.Plugins[terway.PluginName])
++			require.Len(t, node.Plugins, 2)
++			if tt.wantErr {
++				return
++			}
++			_, present := cfg.Plugins[terway.PluginName]
++			require.Equal(t, tt.want, present)
++			require.Same(t, other, cfg.Plugins["other"])
++			// A subsequent trunk regeneration must retain its hook on a mixed node.
++			restored, err := terwayEndpointConfig(&terwayHookEndpoint{properties: trunk.Properties()}, node)
++			require.NoError(t, err)
++			require.Same(t, vlan, restored.Plugins[terway.PluginName])
++		})
++	}
++	t.Run("disabled", func(t *testing.T) {
++		node := &config.Config{}
++		got, err := terwayEndpointConfig(&terwayHookEndpoint{}, node)
++		require.NoError(t, err)
++		require.Same(t, node, got)
++	})
++}
+-- 
+2.50.1 (Apple Git-155)
+
