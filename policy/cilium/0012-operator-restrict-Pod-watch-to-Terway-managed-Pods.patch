@@ -1,0 +1,236 @@
+From bc9a3145c76c6f01ab96d6d333c988744683b3c1 Mon Sep 17 00:00:00 2001
+From: TonyNee <taoni.nt@alibaba-inc.com>
+Date: Fri, 11 Dec 2026 16:14:06 +0800
+Subject: [PATCH 12/12] operator: restrict Pod watch to Terway-managed Pods
+
+Signed-off-by: TonyNee <taoni.nt@alibaba-inc.com>
+---
+ operator/endpointgc/gc.go        |  15 +++-
+ operator/k8s/resource_ctors.go   |   8 +-
+ operator/k8s/terway_pod_watch.go | 150 +++++++++++++++++++++++++++++++
+ 3 files changed, 165 insertions(+), 8 deletions(-)
+ create mode 100644 operator/k8s/terway_pod_watch.go
+
+diff --git a/operator/endpointgc/gc.go b/operator/endpointgc/gc.go
+index bb46012777..c6411ebb5b 100644
+--- a/operator/endpointgc/gc.go
++++ b/operator/endpointgc/gc.go
+@@ -176,7 +176,7 @@ func (g *GC) checkIfCEPShouldBeDeleted(ctx context.Context, cep *cilium_api_v2.C
+ 	for _, owner := range cep.ObjectMeta.OwnerReferences {
+ 		switch owner.Kind {
+ 		case "Pod":
+-			result := g.checkPodForCEP(resource.Key{Name: owner.Name, Namespace: cep.Namespace}, podStore, scopedLog)
++			result := g.checkPodForCEP(ctx, resource.Key{Name: owner.Name, Namespace: cep.Namespace}, podStore, scopedLog)
+ 			if result.validated {
+ 				return result.shouldBeDeleted
+ 			}
+@@ -189,6 +189,7 @@ func (g *GC) checkIfCEPShouldBeDeleted(ctx context.Context, cep *cilium_api_v2.C
+ 		// Check for a Pod in case none of the owners existed
+ 		// This keeps the old behavior even if OwnerReferences are missing
+ 		result := g.checkPodForCEP(
++			ctx,
+ 			resource.Key{Name: cep.Name, Namespace: cep.Namespace}, podStore, scopedLog)
+ 		if result.validated {
+ 			return result.shouldBeDeleted
+@@ -197,13 +198,21 @@ func (g *GC) checkIfCEPShouldBeDeleted(ctx context.Context, cep *cilium_api_v2.C
+ 	return true
+ }
+ 
+-func (g *GC) checkPodForCEP(key resource.Key, podStore resource.Store[*slim_corev1.Pod], scopedLog *slog.Logger) deleteCheckResult {
++func (g *GC) checkPodForCEP(ctx context.Context, key resource.Key, podStore resource.Store[*slim_corev1.Pod], scopedLog *slog.Logger) deleteCheckResult {
+ 	pod, exists, err := podStore.GetByKey(key)
+ 	if err != nil {
+ 		scopedLog.Warn("Unable to get pod from store", logfields.Error, err)
+ 	}
+ 	if !exists {
+-		return deleteCheckResult{validated: false}
++		// A Pod outside the informer selector may still own a live CEP.
++		pod, err = g.clientset.Slim().CoreV1().Pods(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
++		if k8serrors.IsNotFound(err) {
++			return deleteCheckResult{validated: false}
++		}
++		if err != nil {
++			scopedLog.WarnContext(ctx, "Unable to verify Pod for CiliumEndpoint GC", logfields.Error, err)
++			return deleteCheckResult{validated: true, shouldBeDeleted: false}
++		}
+ 	}
+ 	// In Kubernetes Jobs, Pods can be left in Kubernetes until the Job
+ 	// is deleted. If the Job is never deleted, Cilium will never receive a Pod
+diff --git a/operator/k8s/resource_ctors.go b/operator/k8s/resource_ctors.go
+index db40eae8ff..2a49dca172 100644
+--- a/operator/k8s/resource_ctors.go
++++ b/operator/k8s/resource_ctors.go
+@@ -98,14 +98,12 @@ func CiliumBGPNodeConfigOverrideResource(lc cell.Lifecycle, cs client.Clientset,
+ 	return resource.New[*cilium_api_v2.CiliumBGPNodeConfigOverride](lc, lw, resource.WithMetric("CiliumBGPNodeConfigOverride")), nil
+ }
+ 
+-func PodResource(lc cell.Lifecycle, cs client.Clientset, opts ...func(*metav1.ListOptions)) (resource.Resource[*slim_corev1.Pod], error) {
++func PodResource(lc cell.Lifecycle, cs client.Clientset) (resource.Resource[*slim_corev1.Pod], error) {
+ 	if !cs.IsEnabled() {
+ 		return nil, nil
+ 	}
+-	lw := utils.ListerWatcherWithModifiers(
+-		utils.ListerWatcherFromTyped[*slim_corev1.PodList](cs.Slim().CoreV1().Pods("")),
+-		opts...,
+-	)
++	core := cs.Slim().CoreV1()
++	lw := newTerwayPodListWatch(lc, core.Pods(metav1.NamespaceAll), core.Nodes())
+ 
+ 	indexers := cache.Indexers{
+ 		// The index will be used only by Operator Managing CIDs to reconcile NS labels changes.
+diff --git a/operator/k8s/terway_pod_watch.go b/operator/k8s/terway_pod_watch.go
+new file mode 100644
+index 0000000000..cd542e1ead
+--- /dev/null
++++ b/operator/k8s/terway_pod_watch.go
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright Authors of Cilium
++
++package k8s
++
++import (
++	"context"
++	"slices"
++	"strings"
++
++	"github.com/cilium/hive/cell"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/fields"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/util/sets"
++	"k8s.io/apimachinery/pkg/watch"
++	"k8s.io/client-go/tools/cache"
++
++	"github.com/cilium/cilium/pkg/k8s/resource"
++	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
++	slim_client "github.com/cilium/cilium/pkg/k8s/slim/k8s/client/clientset/versioned/typed/core/v1"
++	"github.com/cilium/cilium/pkg/k8s/utils"
++)
++
++const (
++	terwayPodLabelSelector = "k8s.aliyun.com/ignore-by-terway!=true"
++	virtualKubeletSelector = "type=virtual-kubelet"
++)
++
++func newTerwayPodListWatch(lc cell.Lifecycle, pods slim_client.PodInterface, nodes slim_client.NodeInterface) *cache.ListWatch {
++	virtualNodes := resource.New[*slim_corev1.Node](lc, utils.ListerWatcherWithModifier(
++		utils.ListerWatcherFromTyped[*slim_corev1.NodeList](nodes),
++		func(opts *metav1.ListOptions) { opts.LabelSelector = virtualKubeletSelector },
++	))
++
++	// The reflector serializes LIST and WATCH. Keep the selector fixed across
++	// pages of a LIST and across WATCH reconnects that reuse its resource version.
++	var listedNodes sets.Set[string]
++	var listedSelector string
++	setListedNodes := func(nodes sets.Set[string]) {
++		if listedSelector == "" || !listedNodes.Equal(nodes) {
++			listedNodes = nodes
++			listedSelector = terwayPodNodeSelector(nodes)
++		}
++	}
++	return &cache.ListWatch{
++		ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
++			if opts.Continue == "" {
++				store, err := virtualNodes.Store(ctx)
++				if err != nil {
++					return nil, err
++				}
++				setListedNodes(virtualKubeletNodeNames(store))
++			}
++			opts.FieldSelector = listedSelector
++			opts.LabelSelector = terwayPodLabelSelector
++			return pods.List(ctx, opts)
++		},
++		WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
++			store, err := virtualNodes.Store(ctx)
++			if err != nil {
++				return nil, err
++			}
++			nodeNames := virtualKubeletNodeNames(store)
++			if opts.SendInitialEvents != nil && *opts.SendInitialEvents {
++				// A streaming LIST replaces the cache and can use the new selector.
++				setListedNodes(nodeNames)
++			}
++			if listedSelector == "" || !listedNodes.Equal(nodeNames) {
++				// A WATCH resumed at the old resource version cannot reconcile
++				// Pods that entered or left the selector without a Pod update.
++				return nil, apierrors.NewResourceExpired("virtual kubelet nodes changed, relist Terway Pods")
++			}
++
++			watchCtx, cancel := context.WithCancel(ctx)
++			virtualNodeEvents := virtualNodes.Events(watchCtx)
++			go func() {
++				if virtualKubeletNodeSetChanged(virtualNodeEvents, nodeNames) {
++					cancel()
++				}
++			}()
++
++			opts.FieldSelector = listedSelector
++			opts.LabelSelector = terwayPodLabelSelector
++			w, err := pods.Watch(watchCtx, opts)
++			if err != nil {
++				cancel()
++				return nil, err
++			}
++			context.AfterFunc(watchCtx, w.Stop)
++			return &terwayPodWatch{Interface: w, cancel: cancel}, nil
++		},
++	}
++}
++
++func virtualKubeletNodeNames(store resource.Store[*slim_corev1.Node]) sets.Set[string] {
++	names := sets.New[string]()
++	for keys := store.IterKeys(); keys.Next(); {
++		names.Insert(keys.Key().Name)
++	}
++	return names
++}
++
++func virtualKubeletNodeSetChanged(events <-chan resource.Event[*slim_corev1.Node], expected sets.Set[string]) bool {
++	// Collect the initial replay and check it at Sync to catch changes between
++	// taking the selector snapshot and subscribing to Node events.
++	nodes := make(sets.Set[string], len(expected))
++	synced := false
++	for event := range events {
++		var changed bool
++		switch event.Kind {
++		case resource.Upsert:
++			changed = !nodes.Has(event.Key.Name)
++			if changed {
++				nodes.Insert(event.Key.Name)
++			}
++		case resource.Delete:
++			changed = nodes.Has(event.Key.Name)
++			nodes.Delete(event.Key.Name)
++		case resource.Sync:
++			changed = !nodes.Equal(expected)
++			synced = true
++		}
++		event.Done(nil)
++		if synced && changed {
++			return true
++		}
++	}
++	return false
++}
++
++func terwayPodNodeSelector(nodes sets.Set[string]) string {
++	terms := make([]string, 0, len(nodes)+1)
++	terms = append(terms, fields.OneTermNotEqualSelector("spec.nodeName", "").String())
++	for name := range nodes {
++		terms = append(terms, fields.OneTermNotEqualSelector("spec.nodeName", name).String())
++	}
++	slices.Sort(terms)
++	return strings.Join(terms, ",")
++}
++
++type terwayPodWatch struct {
++	watch.Interface
++	cancel context.CancelFunc
++}
++
++func (w *terwayPodWatch) Stop() {
++	w.cancel()
++}
