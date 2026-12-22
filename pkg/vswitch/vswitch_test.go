@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/AliyunContainerService/terway/pkg/aliyun/client/mocks"
+	"github.com/AliyunContainerService/terway/types"
 )
 
 func TestSwitchPool_GetOne(t *testing.T) {
@@ -53,7 +54,7 @@ func TestSwitchPool_GetOne(t *testing.T) {
 		AvailableIpAddressCount: 10,
 	}, nil).Maybe()
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	for i := 0; i < 10; i++ {
@@ -104,7 +105,7 @@ func TestGetByID(t *testing.T) {
 	}, nil).Maybe()
 	openAPI.On("DescribeVSwitchByID", mock.Anything, "vsw-3").Return(nil, fmt.Errorf("err")).Maybe()
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 	switchPool.Add(&Switch{
 		ID:               "vsw-1",
@@ -131,7 +132,7 @@ func TestGetByID(t *testing.T) {
 
 func TestSwitchPool_GetOne_WithEmptySwitches(t *testing.T) {
 	openAPI := mocks.NewVPC(t)
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	_, err = switchPool.GetOne(context.Background(), openAPI, "zone-1", []string{}, &SelectOptions{
@@ -149,12 +150,69 @@ func TestSwitchPool_GetOne_WithNilOptions(t *testing.T) {
 		AvailableIpAddressCount: 10,
 	}, nil)
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	sw, err := switchPool.GetOne(context.Background(), openAPI, "zone-1", []string{"vsw-1"})
 	assert.NoError(t, err)
 	assert.Equal(t, "vsw-1", sw.ID)
+}
+
+func TestSwitchPool_GetOne_DualStack(t *testing.T) {
+	openAPI := mocks.NewVPC(t)
+	pool, err := NewSwitchPool(100, "100m", types.IPStackDual)
+	assert.NoError(t, err)
+	pool.Add(&Switch{ID: "vsw-empty", Zone: "zone-1", IPv6CIDR: "fd00::/64"})
+	pool.Add(&Switch{ID: "vsw-first", Zone: "zone-1", AvailableIPCount: 10})
+	pool.Add(&Switch{ID: "vsw-most", Zone: "zone-1", AvailableIPCount: 100})
+	ids := []string{"vsw-empty", "vsw-first", "vsw-most"}
+
+	for _, tc := range []struct {
+		policy SelectionPolicy
+		want   string
+	}{
+		{VSwitchSelectionPolicyMost, "vsw-most"},
+		{VSwitchSelectionPolicyOrdered, "vsw-first"},
+	} {
+		sw, err := pool.GetOne(context.Background(), openAPI, "zone-1", ids, &SelectOptions{VSwitchSelectPolicy: tc.policy})
+		if assert.NoError(t, err) {
+			assert.Equal(t, tc.want, sw.ID)
+		}
+	}
+	pool.Block("vsw-first")
+	_, err = pool.GetOne(context.Background(), openAPI, "zone-1", []string{"vsw-first"})
+	assert.ErrorIs(t, err, ErrIPNotEnough)
+}
+
+func TestSwitchPool_GetOne_IPv6Only(t *testing.T) {
+	for _, policy := range []SelectionPolicy{VSwitchSelectionPolicyOrdered, VSwitchSelectionPolicyRandom, VSwitchSelectionPolicyMost} {
+		for _, zone := range []string{"zone-1", "zone-2"} {
+			t.Run(fmt.Sprintf("%s/%s", policy, zone), func(t *testing.T) {
+				openAPI := mocks.NewVPC(t)
+				pool, err := NewSwitchPool(100, "100m", types.IPStackIPv6)
+				assert.NoError(t, err)
+				pool.Add(&Switch{ID: "vsw-ipv4", Zone: "zone-1", AvailableIPCount: 100})
+				pool.Add(&Switch{ID: "vsw-b", Zone: "zone-1", IPv6CIDR: "fd00::/64"})
+				pool.Add(&Switch{ID: "vsw-a", Zone: "zone-1", AvailableIPCount: 100, IPv6CIDR: "fd01::/64"})
+				ids := []string{"vsw-ipv4", "vsw-b", "vsw-a"}
+				opts := &SelectOptions{IgnoreZone: zone != "zone-1", VSwitchSelectPolicy: policy}
+
+				for _, want := range []string{"vsw-b", "vsw-a"} {
+					sw, err := pool.GetOne(context.Background(), openAPI, zone, ids, opts)
+					if !assert.NoError(t, err) {
+						return
+					}
+					assert.Equal(t, want, sw.ID)
+					assert.Equal(t, []string{"vsw-ipv4", "vsw-b", "vsw-a"}, ids)
+					pool.Block(sw.ID)
+				}
+				_, err = pool.GetOne(context.Background(), openAPI, zone, ids, opts)
+				assert.ErrorIs(t, err, ErrNoAvailableVSwitch)
+				assert.ErrorIs(t, err, ErrIPNotEnough)
+				assert.ErrorContains(t, err, "IPv6 is not enabled")
+			})
+		}
+	}
 }
 
 func TestSwitchPool_GetOne_IgnoreZone(t *testing.T) {
@@ -165,7 +223,7 @@ func TestSwitchPool_GetOne_IgnoreZone(t *testing.T) {
 		AvailableIpAddressCount: 10,
 	}, nil)
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Test with IgnoreZone=true
@@ -193,7 +251,7 @@ func TestSwitchPool_CacheExpiration(t *testing.T) {
 	}, nil)
 
 	// Create switch pool with very short TTL for testing cache expiration
-	switchPool, err := NewSwitchPool(100, "1ms")
+	switchPool, err := NewSwitchPool(100, "1ms", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Add switch to cache
@@ -223,7 +281,7 @@ func TestSwitchPool_GetOne_WithErrorFromAPI(t *testing.T) {
 	openAPI := mocks.NewVPC(t)
 	openAPI.On("DescribeVSwitchByID", mock.Anything, "vsw-1").Return(nil, fmt.Errorf("api error"))
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	_, err = switchPool.GetOne(context.Background(), openAPI, "zone-1", []string{"vsw-1"}, &SelectOptions{
@@ -256,7 +314,7 @@ func TestSwitchPool_GetOne_WithMostPolicy(t *testing.T) {
 		AvailableIpAddressCount: 50,
 	}, nil).Maybe()
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Test VSwitchSelectionPolicyMost - should select the vswitch with most available IPs
@@ -280,7 +338,7 @@ func TestSwitchPool_GetOne_WithMostPolicy(t *testing.T) {
 
 func TestSwitchPool_Block(t *testing.T) {
 	openAPI := mocks.NewVPC(t)
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Test blocking a switch that exists in cache
@@ -325,7 +383,7 @@ func TestSwitchPool_Block_AffectsSelection(t *testing.T) {
 		AvailableIpAddressCount: 5,
 	}, nil).Maybe()
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Initially both switches should be available
@@ -367,7 +425,7 @@ func TestSwitchPool_GetOne_WithMostPolicy_GetByIDError(t *testing.T) {
 		AvailableIpAddressCount: 20,
 	}, nil).Maybe()
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Test with VSwitchSelectionPolicyMost where one vSwitch fails to get
@@ -414,7 +472,7 @@ func TestSwitchPool_GetOne_FallbackSwitches_IPNotEnough(t *testing.T) {
 		AvailableIpAddressCount: 0, // No IPs available
 	}, nil).Maybe()
 
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Test with IgnoreZone=true, requesting zone-0 but switches are in other zones
@@ -442,7 +500,7 @@ func TestSwitchPool_GetOne_FallbackSwitches_IPNotEnough(t *testing.T) {
 // This covers lines 187-191 in vswitch.go. This is for test purposes.
 func TestSwitchPool_Del(t *testing.T) {
 	openAPI := mocks.NewVPC(t)
-	switchPool, err := NewSwitchPool(100, "100m")
+	switchPool, err := NewSwitchPool(100, "100m", types.IPStackIPv4)
 	assert.NoError(t, err)
 
 	// Add switches to cache
@@ -504,6 +562,6 @@ func TestSwitchPool_Del(t *testing.T) {
 }
 
 func TestNewSwitchPool_InvalidDuration(t *testing.T) {
-	_, err := NewSwitchPool(100, "invalid-duration")
+	_, err := NewSwitchPool(100, "invalid-duration", types.IPStackIPv4)
 	assert.Error(t, err)
 }

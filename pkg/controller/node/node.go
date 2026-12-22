@@ -60,7 +60,7 @@ func init() {
 
 		nodePredicate := &predicateForNodeEvent{
 			nodeLabelWhiteList: ctrlCtx.Config.NodeLabelWhiteList,
-			supportEFLO:        utilfeature.DefaultMutableFeatureGate.Enabled(feature.EFLO),
+			supportEFLO:        utilfeature.DefaultMutableFeatureGate.Enabled(feature.EFLO) && ctrlCtx.Config.IPStack != string(types.IPStackIPv6),
 		}
 		return ctrl.NewControllerManagedBy(mgr).
 			Named(ControllerName).
@@ -82,7 +82,7 @@ func init() {
 				scheme:          mgr.GetScheme(),
 				record:          mgr.GetEventRecorder(utils.EventName(ControllerName)),
 				aliyun:          ctrlCtx.AliyunClient,
-				supportEFLO:     utilfeature.DefaultMutableFeatureGate.Enabled(feature.EFLO),
+				supportEFLO:     nodePredicate.supportEFLO,
 				nodePredicate:   nodePredicate,
 				nodeStatusCache: ctrlCtx.NodeStatusCache,
 				centralizedIPAM: ctrlCtx.Config.CentralizedIPAM,

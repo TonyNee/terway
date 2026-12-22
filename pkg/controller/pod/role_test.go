@@ -78,7 +78,7 @@ var _ = Describe("Pod role persistence and preflight", func() {
 		}, nil).Twice()
 		api.On("DeleteNetworkInterfaceV2", ownerCtx, eniID).Return(nil).Once()
 
-		swPool, err := vswpool.NewSwitchPool(100, "10m")
+		swPool, err := vswpool.NewSwitchPool(100, "10m", terwayTypes.IPStackIPv4)
 		Expect(err).NotTo(HaveOccurred())
 		controlplane.SetConfig(&controlplane.Config{})
 		r := &ReconcilePod{client: k8sClient, aliyun: api, swPool: swPool, record: events.NewFakeRecorder(100)}
@@ -136,7 +136,7 @@ var _ = Describe("Pod role persistence and preflight", func() {
 		api := mocks.NewOpenAPI(GinkgoT())
 		api.On("GetVPC").Return(vpcMock).Maybe()
 
-		swPool, err := vswpool.NewSwitchPool(100, "10m")
+		swPool, err := vswpool.NewSwitchPool(100, "10m", terwayTypes.IPStackIPv4)
 		Expect(err).NotTo(HaveOccurred())
 		r := &ReconcilePod{client: k8sClient, aliyun: api, swPool: swPool}
 

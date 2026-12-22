@@ -216,7 +216,7 @@ func main() {
 		mgr.GetWebhookServer().Register("/validate", webhook.ValidateHook(cfg))
 	}
 
-	vSwitchCtrl, err := vswitch.NewSwitchPool(cfg.VSwitchPoolSize, cfg.VSwitchCacheTTL)
+	vSwitchCtrl, err := vswitch.NewSwitchPool(cfg.VSwitchPoolSize, cfg.VSwitchCacheTTL, types.IPStack(cfg.IPStack))
 	if err != nil {
 		panic(err)
 	}

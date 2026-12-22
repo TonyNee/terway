@@ -129,6 +129,10 @@ func (b *NetworkServiceBuilder) InitK8S() *NetworkServiceBuilder {
 	}
 
 	if utils.ISLingJunNode(b.service.k8s.Node().Labels) {
+		if b.config.IPStack == string(types.IPStackIPv6) {
+			b.err = fmt.Errorf("IPv6-only networking is not supported on LingJun nodes")
+			return b
+		}
 		serviceLog.Info("lingjun node detected")
 		b.eflo = true
 	}
@@ -288,7 +292,7 @@ func (b *NetworkServiceBuilder) setupENIManager() error {
 
 	serviceLog.Info("pool config", "pool", fmt.Sprintf("%+v", poolConfig))
 
-	vswPool, err := vswpool.NewSwitchPool(100, "10m")
+	vswPool, err := vswpool.NewSwitchPool(100, "10m", types.IPStack(b.config.IPStack))
 	if err != nil {
 		return fmt.Errorf("error init vsw pool, %w", err)
 	}

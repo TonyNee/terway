@@ -35,7 +35,7 @@ var _ = Describe("Networking controller", func() {
 		openAPI.On("GetVPC").Return(vpcClient).Maybe()
 
 		var err error
-		switchPool, err = vswpool.NewSwitchPool(100, "10m")
+		switchPool, err = vswpool.NewSwitchPool(100, "10m", "ipv4")
 		Expect(err).NotTo(HaveOccurred())
 	})
 

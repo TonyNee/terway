@@ -2013,7 +2013,7 @@ func TestNetworkServiceBuilder_setupENIManager_Success(t *testing.T) {
 	})
 
 	// 3. Mock factory and vswitch pool
-	patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string) (*vswpool.SwitchPool, error) {
+	patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string, ipStack types.IPStack) (*vswpool.SwitchPool, error) {
 		return &vswpool.SwitchPool{}, nil
 	})
 

@@ -27,6 +27,7 @@ import (
 	"github.com/AliyunContainerService/terway/pkg/storage"
 	"github.com/AliyunContainerService/terway/pkg/utils/nodecap"
 	vswpool "github.com/AliyunContainerService/terway/pkg/vswitch"
+	"github.com/AliyunContainerService/terway/types"
 	"github.com/AliyunContainerService/terway/types/daemon"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1073,7 +1074,7 @@ func TestNetworkServiceBuilder_setupENIManager_ErrorPaths(t *testing.T) {
 			patches.ApplyFunc(getPoolConfig, func(cfg *daemon.Config, daemonMode string, limit *client.Limits) (*daemon.PoolConfig, error) {
 				return &daemon.PoolConfig{Capacity: 10, MaxENI: 3}, nil
 			})
-			patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string) (*vswpool.SwitchPool, error) {
+			patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string, ipStack types.IPStack) (*vswpool.SwitchPool, error) {
 				return &vswpool.SwitchPool{}, nil
 			})
 
@@ -1598,6 +1599,8 @@ func Test_InitK8S(t *testing.T) {
 	assert.Nil(t, result.err)
 	assert.Equal(t, mockK8s, result.service.k8s)
 
+	builder.config.IPStack = string(types.IPStackIPv6)
+	assert.ErrorContains(t, builder.InitK8S().err, "IPv6-only networking is not supported on LingJun nodes")
 }
 
 func TestNetworkServiceBuilder_ReportDatapath(t *testing.T) {
@@ -2069,7 +2072,7 @@ func TestSetupENIManager_ExclusiveENI_DisablesTrunking(t *testing.T) {
 	patches.ApplyFunc(getPoolConfig, func(cfg *daemon.Config, daemonMode string, limit *client.Limits) (*daemon.PoolConfig, error) {
 		return &daemon.PoolConfig{Capacity: 5, MaxENI: 3}, nil
 	})
-	patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string) (*vswpool.SwitchPool, error) {
+	patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string, ipStack types.IPStack) (*vswpool.SwitchPool, error) {
 		return &vswpool.SwitchPool{}, nil
 	})
 
@@ -2155,7 +2158,7 @@ func TestSetupENIManager_ENIMultiIP_PreservesTrunking(t *testing.T) {
 	patches.ApplyFunc(getPoolConfig, func(cfg *daemon.Config, daemonMode string, limit *client.Limits) (*daemon.PoolConfig, error) {
 		return &daemon.PoolConfig{Capacity: 30, MaxENI: 3, MaxMemberENI: 10}, nil
 	})
-	patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string) (*vswpool.SwitchPool, error) {
+	patches.ApplyFunc(vswpool.NewSwitchPool, func(size int, ttl string, ipStack types.IPStack) (*vswpool.SwitchPool, error) {
 		return &vswpool.SwitchPool{}, nil
 	})
 

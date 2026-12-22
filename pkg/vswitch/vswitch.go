@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/AliyunContainerService/terway/pkg/aliyun/client"
+	"github.com/AliyunContainerService/terway/types"
 )
 
 var ErrNoAvailableVSwitch = errors.New("no available vSwitch")
@@ -43,6 +44,7 @@ type Switch struct {
 	AvailableIPCount int64 // for ipv4
 	IPv4CIDR         string
 	IPv6CIDR         string
+	IPv6Blocked      bool
 }
 
 type ByAvailableIP []Switch
@@ -53,20 +55,35 @@ func (a ByAvailableIP) Less(i, j int) bool { return a[i].AvailableIPCount > a[j]
 
 // SwitchPool contain all vSwitches
 type SwitchPool struct {
-	cache *cache.LRUExpireCache
-	ttl   time.Duration
+	cache   *cache.LRUExpireCache
+	ttl     time.Duration
+	ipStack types.IPStack
 
 	g singleflight.Group
 }
 
 // NewSwitchPool create pool and set vSwitches to pool
-func NewSwitchPool(size int, ttl string) (*SwitchPool, error) {
+func NewSwitchPool(size int, ttl string, ipStack types.IPStack) (*SwitchPool, error) {
 	t, err := time.ParseDuration(ttl)
 	if err != nil {
 		return nil, err
 	}
 
-	return &SwitchPool{cache: cache.NewLRUExpireCache(size), ttl: t}, nil
+	return &SwitchPool{cache: cache.NewLRUExpireCache(size), ttl: t, ipStack: ipStack}, nil
+}
+
+func (s *SwitchPool) checkAvailable(vsw *Switch) error {
+	if s.ipStack == types.IPStackIPv6 {
+		if vsw.IPv6CIDR == "" {
+			return fmt.Errorf("%s IPv6 is not enabled", vsw.ID)
+		}
+		if vsw.IPv6Blocked {
+			return fmt.Errorf("%s %w", vsw.ID, ErrIPNotEnough)
+		}
+	} else if vsw.AvailableIPCount == 0 {
+		return fmt.Errorf("%s %w", vsw.ID, ErrIPNotEnough)
+	}
+	return nil
 }
 
 // GetOne get one vSwitch by zone and limit in ids
@@ -76,6 +93,9 @@ func (s *SwitchPool) GetOne(ctx context.Context, client client.VPC, zone string,
 
 	selectOptions := &SelectOptions{}
 	selectOptions.ApplyOptions(opts)
+	if s.ipStack == types.IPStackIPv6 {
+		selectOptions.VSwitchSelectPolicy = VSwitchSelectionPolicyOrdered
+	}
 
 	switch selectOptions.VSwitchSelectPolicy {
 	case VSwitchSelectionPolicyRandom:
@@ -120,16 +140,16 @@ func (s *SwitchPool) GetOne(ctx context.Context, client client.VPC, zone string,
 			}
 			continue
 		}
-		if vsw.AvailableIPCount == 0 {
-			errs = append(errs, fmt.Errorf("%s %w", vsw.ID, ErrIPNotEnough))
+		if err := s.checkAvailable(vsw); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		return vsw, nil
 	}
 
 	for _, vsw := range fallBackSwitches {
-		if vsw.AvailableIPCount == 0 {
-			errs = append(errs, fmt.Errorf("%s %w", vsw.ID, ErrIPNotEnough))
+		if err := s.checkAvailable(vsw); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		return vsw, nil
@@ -175,7 +195,11 @@ func (s *SwitchPool) Block(id string) {
 		return
 	}
 	vsw := *(v.(*Switch))
-	vsw.AvailableIPCount = 0
+	if s.ipStack == types.IPStackIPv6 {
+		vsw.IPv6Blocked = true
+	} else {
+		vsw.AvailableIPCount = 0
+	}
 	s.cache.Add(id, &vsw, s.ttl)
 }
 

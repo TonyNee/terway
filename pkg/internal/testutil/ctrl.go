@@ -20,7 +20,7 @@ import (
 )
 
 func NewManager(rest *rest.Config, openAPI aliyun.OpenAPI, directClient client.Client) (manager.Manager, *register.ControllerCtx) {
-	vSwitchCtrl, _ := vswitch.NewSwitchPool(100, "10m")
+	vSwitchCtrl, _ := vswitch.NewSwitchPool(100, "10m", "ipv4")
 	options := ctrl.Options{
 		WebhookServer: wh.NewServer(wh.Options{
 			Port: 0,

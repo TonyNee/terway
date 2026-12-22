@@ -44,7 +44,7 @@ var _ = Describe("Pod controller", func() {
 		openAPI.On("GetVPC").Return(vpcClient).Maybe()
 
 		var err error
-		switchPool, err = vswpool.NewSwitchPool(100, "10m")
+		switchPool, err = vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 		Expect(err).NotTo(HaveOccurred())
 	})
 

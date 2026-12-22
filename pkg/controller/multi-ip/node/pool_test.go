@@ -2561,7 +2561,7 @@ var _ = Describe("Test ReconcileNode", func() {
 		openAPI.On("GetVPC").Return(vpcClient).Maybe()
 		openAPI.On("GetECS").Return(ecsClient).Maybe()
 		var err error
-		switchPool, err = vswpool.NewSwitchPool(100, "10m")
+		switchPool, err = vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 		Expect(err).NotTo(HaveOccurred())
 
 		k8sNode := &corev1.Node{
@@ -4492,7 +4492,7 @@ var _ = Describe("Test ReconcileNode", func() {
 			ctx := context.TODO()
 
 			// Create new vSwitch pool for this test
-			vsw, err := vswpool.NewSwitchPool(100, "10m")
+			vsw, err := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Setup mock API to return error when looking up vSwitch

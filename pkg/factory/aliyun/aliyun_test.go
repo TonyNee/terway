@@ -10,7 +10,9 @@ import (
 	apiErr "github.com/AliyunContainerService/terway/pkg/aliyun/client/errors"
 	mockclient "github.com/AliyunContainerService/terway/pkg/aliyun/client/mocks"
 	"github.com/AliyunContainerService/terway/pkg/aliyun/eni"
+	"github.com/AliyunContainerService/terway/pkg/backoff"
 	vswpool "github.com/AliyunContainerService/terway/pkg/vswitch"
+	"github.com/AliyunContainerService/terway/types"
 	"github.com/AliyunContainerService/terway/types/daemon"
 
 	"github.com/alibabacloud-go/tea/tea"
@@ -86,6 +88,7 @@ func testCreateNetworkInterface(t *testing.T, ipv6Only, missingIPv6 bool) {
 		VSwitchId:               vswID,
 		ZoneId:                  "zone-id",
 		AvailableIpAddressCount: 100,
+		Ipv6CidrBlock:           "fd00::/64",
 	}, nil).Maybe()
 
 	createResp := &client.NetworkInterface{
@@ -147,7 +150,11 @@ func testCreateNetworkInterface(t *testing.T, ipv6Only, missingIPv6 bool) {
 		ENITags:          map[string]string{"foo": "bar"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	ipStack := types.IPStackDual
+	if ipv6Only {
+		ipStack = types.IPStackIPv6
+	}
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", ipStack)
 
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
@@ -255,7 +262,7 @@ func TestAliyun_UnAssignNIPv4_ForbiddenError(t *testing.T) {
 	cfg := &daemon.ENIConfig{
 		EnableIPv4: true,
 	}
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
 	err := a.UnAssignNIPv4(eniID, ips, mac)
@@ -290,7 +297,7 @@ func TestAliyun_UnAssignNIPv4_RetryableError(t *testing.T) {
 	cfg := &daemon.ENIConfig{
 		EnableIPv4: true,
 	}
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
 	err := a.UnAssignNIPv4(eniID, ips, mac)
@@ -342,7 +349,7 @@ func TestAliyun_UnAssignNIPv6_ForbiddenError(t *testing.T) {
 	cfg := &daemon.ENIConfig{
 		EnableIPv6: true,
 	}
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv6)
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
 	err := a.UnAssignNIPv6(eniID, ips, mac)
@@ -462,7 +469,7 @@ func TestAliyun_GetAttachedNetworkInterface_GetENIsError(t *testing.T) {
 	getter := &errorENIInfoGetter{}
 
 	cfg := &daemon.ENIConfig{}
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, getter, vswPool, cfg)
 
 	enis, err := a.GetAttachedNetworkInterface("")
@@ -475,7 +482,7 @@ func TestAliyun_GetAttachedNetworkInterface_EmptyENIs(t *testing.T) {
 	getter := &emptyENIInfoGetter{}
 
 	cfg := &daemon.ENIConfig{}
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, getter, vswPool, cfg)
 
 	enis, err := a.GetAttachedNetworkInterface("")
@@ -520,7 +527,7 @@ func TestAliyun_GetAttachedNetworkInterface_WithTrunkENI(t *testing.T) {
 	cfg := &daemon.ENIConfig{
 		EniTypeAttr: daemon.FeatTrunk,
 	}
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, getter, vswPool, cfg)
 
 	result, err := a.GetAttachedNetworkInterface(trunkENIID)
@@ -620,6 +627,39 @@ func TestAliyun_DeleteNetworkInterface_DetachError(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestAliyun_CreateNetworkInterface_IPv6OnlyVSwitchRetry(t *testing.T) {
+	original := backoff.Backoff(backoff.ENICreate)
+	short := original
+	short.Duration = 0
+	short.Steps = 2
+	backoff.OverrideBackoff(map[string]backoff.ExtendedBackoff{backoff.ENICreate: short})
+	t.Cleanup(func() { backoff.OverrideBackoff(map[string]backoff.ExtendedBackoff{backoff.ENICreate: original}) })
+
+	api := mockclient.NewOpenAPI(t)
+	ecs := mockclient.NewECS(t)
+	api.On("GetVPC").Return(mockclient.NewVPC(t))
+	api.On("GetECS").Return(ecs)
+	pool, err := vswpool.NewSwitchPool(10, "1m", types.IPStackIPv6)
+	if !assert.NoError(t, err) {
+		return
+	}
+	pool.Add(&vswpool.Switch{ID: "vsw-first", Zone: "zone-1", IPv6CIDR: "fd00::/64"})
+	pool.Add(&vswpool.Switch{ID: "vsw-next", Zone: "zone-1", IPv6CIDR: "fd01::/64"})
+	ecs.On("CreateNetworkInterface", mock.Anything, mock.MatchedBy(func(opt *client.CreateNetworkInterfaceOptions) bool {
+		return opt.NetworkInterfaceOptions.VSwitchID == "vsw-first"
+	})).Return(nil, apiErr.WarpError2(&tea.SDKError{Code: tea.String(apiErr.InvalidVSwitchIDIPNotEnough)})).Once()
+	terminal := apiErr.WarpError2(&tea.SDKError{Code: tea.String(apiErr.ErrForbidden)})
+	ecs.On("CreateNetworkInterface", mock.Anything, mock.MatchedBy(func(opt *client.CreateNetworkInterfaceOptions) bool {
+		return opt.NetworkInterfaceOptions.VSwitchID == "vsw-next"
+	})).Return(nil, terminal).Once()
+	a := NewAliyun(context.Background(), api, nil, pool, &daemon.ENIConfig{
+		EnableIPv6: true, ZoneID: "zone-1", VSwitchOptions: []string{"vsw-first", "vsw-next"},
+		VSwitchSelectionPolicy: vswpool.VSwitchSelectionPolicyOrdered,
+	})
+	_, _, _, err = a.CreateNetworkInterface(0, 1, "Secondary")
+	assert.ErrorIs(t, err, terminal)
+}
+
 func TestAliyun_CreateNetworkInterface_InvalidVSwitchIDIPNotEnough(t *testing.T) {
 	openAPI := mockclient.NewOpenAPI(t)
 	ecsClient := mockclient.NewECS(t)
@@ -699,7 +739,7 @@ func TestAliyun_CreateNetworkInterface_InvalidVSwitchIDIPNotEnough(t *testing.T)
 		SecurityGroupIDs: []string{"sg-id"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
@@ -789,7 +829,7 @@ func TestAliyun_CreateNetworkInterface_QuotaExceededPrivateIPAddress(t *testing.
 		SecurityGroupIDs: []string{"sg-id"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
@@ -828,7 +868,7 @@ func TestAliyun_CreateNetworkInterface_PersistentError(t *testing.T) {
 		SecurityGroupIDs: []string{"sg-id"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
@@ -897,7 +937,7 @@ func TestAliyun_CreateNetworkInterface_TrunkType(t *testing.T) {
 		SecurityGroupIDs: []string{"sg-id"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
 	// Test with trunk type
@@ -967,7 +1007,7 @@ func TestAliyun_CreateNetworkInterface_ERDMAType(t *testing.T) {
 		SecurityGroupIDs: []string{"sg-id"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackIPv4)
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
 	// Test with erdma type
@@ -990,7 +1030,7 @@ func TestAliyun_NewAliyun(t *testing.T) {
 		ENITags:          map[string]string{"key": "value"},
 	}
 
-	vswPool, _ := vswpool.NewSwitchPool(100, "10m")
+	vswPool, _ := vswpool.NewSwitchPool(100, "10m", types.IPStackDual)
 	a := NewAliyun(context.Background(), openAPI, nil, vswPool, cfg)
 
 	assert.NotNil(t, a)
@@ -1078,6 +1118,7 @@ func TestAliyun_CreateNetworkInterfaceIPv6OnlyMissingAddresses(t *testing.T) {
 	api.On("GetECS").Return(ecs)
 	vpcAPI.On("DescribeVSwitchByID", mock.Anything, "vsw-test").Return(&vpc.VSwitch{
 		VSwitchId: "vsw-test", ZoneId: "zone-test", AvailableIpAddressCount: 1,
+		Ipv6CidrBlock: "fd00::/64",
 	}, nil)
 	ecs.On("CreateNetworkInterface", mock.Anything, mock.Anything).Return(&client.NetworkInterface{
 		NetworkInterfaceID: "eni-test", PrivateIPAddress: "10.0.0.1",
@@ -1091,7 +1132,7 @@ func TestAliyun_CreateNetworkInterfaceIPv6OnlyMissingAddresses(t *testing.T) {
 		assert.True(t, attached, "cleanup must not detach an ENI that was never attached")
 	}).Return(nil).Once()
 	ecs.On("DeleteNetworkInterface", mock.Anything, "eni-test").Return(nil).Once()
-	pool, err := vswpool.NewSwitchPool(10, "10m")
+	pool, err := vswpool.NewSwitchPool(10, "10m", types.IPStackIPv6)
 	if !assert.NoError(t, err) {
 		return
 	}

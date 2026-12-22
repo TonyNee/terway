@@ -216,6 +216,9 @@ func (m *ReconcilePod) podCreate(ctx context.Context, pod *corev1.Pod) (reconcil
 	if !processNode(node) {
 		return reconcile.Result{}, nil
 	}
+	if cfg := controlplane.GetConfig(); cfg != nil && cfg.IPStack == string(types.IPStackIPv6) && utils.ISLingJunNode(node.Labels) {
+		return reconcile.Result{}, nil
+	}
 
 	if !types.PodUseENI(pod) &&
 		types.NodeExclusiveENIMode(node.Labels) != types.ExclusiveENIOnly &&
