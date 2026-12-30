@@ -1,7 +1,7 @@
 From 1745e30ede3deb9980b8959ae771c08db03755c3 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
 Date: Tue, 15 Dec 2026 21:45:07 +0800
-Subject: [PATCH 12/12] operator: filter unmanaged Pods and virtual nodes from
+Subject: [PATCH 12/13] operator: filter unmanaged Pods and virtual nodes from
  informers
 
 Signed-off-by: TonyNee <taoni.nt@alibaba-inc.com>

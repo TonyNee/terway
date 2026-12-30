@@ -1,0 +1,35 @@
+From f8944edd307a893488c27eb348533aaca5781ccd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=99=B6=E5=B0=BC?= <taoni.nt@alibaba-inc.com>
+Date: Wed, 30 Dec 2026 14:09:42 +0800
+Subject: [PATCH 13/13] datapath: preserve full ifindex in netdev calls map
+ names
+
+Follow PR #50979 to prevent the pin collisions reported in issue #50965.
+
+Signed-off-by: TonyNee <taoni.nt@alibaba-inc.com>
+---
+ pkg/datapath/loader/loader.go | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/pkg/datapath/loader/loader.go b/pkg/datapath/loader/loader.go
+index 50d78efee1..13ca70912e 100644
+--- a/pkg/datapath/loader/loader.go
++++ b/pkg/datapath/loader/loader.go
+@@ -216,7 +216,7 @@ func netdevRewrites(ep datapath.EndpointConfiguration, lnc *datapath.LocalNodeCo
+ 
+ 	renames := map[string]string{
+ 		// Rename the calls map to include the device's ifindex.
+-		"cilium_calls": bpf.LocalMapName(callsmap.NetdevMapName, uint16(ifindex)),
++		"cilium_calls": fmt.Sprintf("%s%05d", callsmap.NetdevMapName, ifindex),
+ 		// Rename the policy map to include the host's endpoint id.
+ 		"cilium_policy_v2": bpf.LocalMapName(policymap.MapName, uint16(ep.GetID())),
+ 	}
+@@ -431,7 +431,7 @@ func ciliumNetRewrites(ep datapath.EndpointConfiguration, lnc *datapath.LocalNod
+ 
+ 	renames := map[string]string{
+ 		// Rename the calls map to include cilium_net's ifindex.
+-		"cilium_calls": bpf.LocalMapName(callsmap.NetdevMapName, uint16(ifindex)),
++		"cilium_calls": fmt.Sprintf("%s%05d", callsmap.NetdevMapName, ifindex),
+ 		// Rename the policy map to include the host endpoint's id.
+ 		"cilium_policy_v2": bpf.LocalMapName(policymap.MapName, uint16(ep.GetID())),
+ 	}
